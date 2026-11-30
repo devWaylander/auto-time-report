@@ -1,4 +1,4 @@
-package weekcard
+package card
 
 import (
 	"regexp"

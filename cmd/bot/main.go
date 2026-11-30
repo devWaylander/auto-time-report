@@ -86,7 +86,7 @@ func run() error {
 			return fmt.Errorf("listen for mini app: %w", err)
 		}
 		server := &http.Server{
-			Handler: http.HandlerFunc(b.ServeMiniApp), ReadTimeout: 8 * time.Second,
+			Handler: b.MiniApp, ReadTimeout: 8 * time.Second,
 			WriteTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second,
 		}
 		defer func() {
@@ -101,7 +101,7 @@ func run() error {
 		}()
 	}
 
-	go notify.New(st, cal, b, cfg.Timezone, user.ID, cfg.DefaultIssue).Run(ctx, weekClosed)
+	go notify.New(st, cal, b.Weeks, cfg.Timezone, user.ID, cfg.DefaultIssue).Run(ctx, weekClosed)
 
 	// Если Telegram недоступен долго, выходим: Docker перезапустит бота, и он заново подключится к сети
 	// VPN-sidecar'а. После перезапуска sidecar'а старое сетевое пространство бота остаётся без сети

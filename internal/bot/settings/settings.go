@@ -1,4 +1,5 @@
-package bot
+// Package settings обрабатывает настройки напоминаний и отпуска
+package settings
 
 import (
 	"context"
@@ -12,9 +13,42 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/chat"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/store"
 )
+
+type Handler struct {
+	store  *store.Store
+	userID int64
+	chat   *chat.Client
+	now    func() time.Time
+}
+
+func New(st *store.Store, userID int64, client *chat.Client, now func() time.Time) *Handler {
+	return &Handler{store: st, userID: userID, chat: client, now: now}
+}
+
+func (b *Handler) HandleCommand(ctx context.Context, cmd, args string) bool {
+	switch cmd {
+	case "/settings":
+		b.sendSettings(ctx)
+	case "/daily":
+		b.cmdDaily(ctx, args)
+	case "/weekly":
+		b.cmdWeekly(ctx, args)
+	case "/vacation":
+		b.cmdVacation(ctx, args)
+	default:
+		return false
+	}
+	return true
+}
+
+func (b *Handler) today() time.Time {
+	now := b.now()
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+}
 
 const settingsPrefix = "set:"
 
@@ -35,19 +69,19 @@ var weekdayNames = map[string]time.Weekday{
 	"пт": time.Friday, "сб": time.Saturday, "вс": time.Sunday,
 }
 
-func (b *Bot) sendSettings(ctx context.Context) {
+func (b *Handler) sendSettings(ctx context.Context) {
 	text, markup, err := b.settingsView(ctx)
 	if err != nil {
 		slog.Error("settings", "error", err)
-		b.notify(ctx, "⚠️ Ошибка чтения настроек, подробности в логах бота")
+		b.chat.Notify(ctx, "⚠️ Ошибка чтения настроек, подробности в логах бота")
 		return
 	}
-	if _, err := b.send(ctx, text, markup); err != nil {
+	if _, err := b.chat.Send(ctx, text, markup); err != nil {
 		slog.Error("send settings", "error", err)
 	}
 }
 
-func (b *Bot) settingsView(ctx context.Context) (string, models.ReplyMarkup, error) {
+func (b *Handler) settingsView(ctx context.Context) (string, models.ReplyMarkup, error) {
 	st, err := b.store.Settings(ctx, b.userID)
 	if err != nil {
 		return "", nil, err
@@ -108,7 +142,10 @@ func settingsKeyboard(st store.Settings, now time.Time) models.ReplyMarkup {
 	}}
 }
 
-func (b *Bot) onSettingsButton(ctx context.Context, cq *models.CallbackQuery, messageID int) {
+func (b *Handler) HandleCallback(ctx context.Context, cq *models.CallbackQuery, messageID int) bool {
+	if !strings.HasPrefix(cq.Data, settingsPrefix) {
+		return false
+	}
 	var change func(*store.Settings)
 	switch cq.Data {
 	case setDailyOn, setDailyOff:
@@ -126,25 +163,26 @@ func (b *Bot) onSettingsButton(ctx context.Context, cq *models.CallbackQuery, me
 	if change != nil {
 		if err := b.updateSettings(ctx, change); err != nil {
 			slog.Error("update settings", "error", err)
-			b.answer(ctx, cq, "Не сохранено", true)
-			return
+			b.chat.Answer(ctx, cq, "Не сохранено", true)
+			return true
 		}
 		answer = "Сохранено"
 	}
-	b.answer(ctx, cq, answer, false)
+	b.chat.Answer(ctx, cq, answer, false)
 	if messageID == 0 {
-		return
+		return true
 	}
 
 	text, markup, err := b.settingsView(ctx)
 	if err != nil {
 		slog.Error("settings", "error", err)
-		return
+		return true
 	}
-	b.edit(ctx, messageID, text, markup)
+	b.chat.EditOrLog(ctx, messageID, text, markup)
+	return true
 }
 
-func (b *Bot) updateSettings(ctx context.Context, change func(*store.Settings)) error {
+func (b *Handler) updateSettings(ctx context.Context, change func(*store.Settings)) error {
 	st, err := b.store.Settings(ctx, b.userID)
 	if err != nil {
 		return err
@@ -153,62 +191,62 @@ func (b *Bot) updateSettings(ctx context.Context, change func(*store.Settings)) 
 	return b.store.UpdateSettings(ctx, st)
 }
 
-func (b *Bot) cmdDaily(ctx context.Context, args string) {
+func (b *Handler) cmdDaily(ctx context.Context, args string) {
 	if !hhmmRe.MatchString(args) {
-		b.notify(ctx, "Формат: /daily 19:30")
+		b.chat.Notify(ctx, "Формат: /daily 19:30")
 		return
 	}
 	if err := b.updateSettings(ctx, func(st *store.Settings) {
 		st.DailyTime, st.DailyEnabled = args, true
 	}); err != nil {
 		slog.Error("update settings", "error", err)
-		b.notify(ctx, "⚠️ Настройки не сохранены")
+		b.chat.Notify(ctx, "⚠️ Настройки не сохранены")
 		return
 	}
-	b.notify(ctx, "🔔 Ежедневное напоминание в "+args+" по рабочим дням, если за день нет записей")
+	b.chat.Notify(ctx, "🔔 Ежедневное напоминание в "+args+" по рабочим дням, если за день нет записей")
 }
 
-func (b *Bot) cmdWeekly(ctx context.Context, args string) {
+func (b *Handler) cmdWeekly(ctx context.Context, args string) {
 	day, hhmm, _ := strings.Cut(args, " ")
 	weekday, ok := weekdayNames[strings.ToLower(strings.TrimSpace(day))]
 	hhmm = strings.TrimSpace(hhmm)
 	if !ok || !hhmmRe.MatchString(hhmm) {
-		b.notify(ctx, "Формат: /weekly пт 16:00 (дни: пн вт ср чт пт сб вс)")
+		b.chat.Notify(ctx, "Формат: /weekly пт 16:00 (дни: пн вт ср чт пт сб вс)")
 		return
 	}
 	if err := b.updateSettings(ctx, func(st *store.Settings) {
 		st.WeeklyWeekday, st.WeeklyTime, st.WeeklyEnabled = weekday, hhmm, true
 	}); err != nil {
 		slog.Error("update settings", "error", err)
-		b.notify(ctx, "⚠️ Настройки не сохранены")
+		b.chat.Notify(ctx, "⚠️ Настройки не сохранены")
 		return
 	}
-	b.notify(ctx, fmt.Sprintf("📅 Недельный предпросмотр: %s в %s", strings.ToLower(calendar.ShortWeekday(weekday)), hhmm))
+	b.chat.Notify(ctx, fmt.Sprintf("📅 Недельный предпросмотр: %s в %s", strings.ToLower(calendar.ShortWeekday(weekday)), hhmm))
 }
 
-func (b *Bot) cmdVacation(ctx context.Context, args string) {
+func (b *Handler) cmdVacation(ctx context.Context, args string) {
 	today := b.today()
 	if args == "off" {
 		if err := b.store.CancelVacations(ctx, b.userID, today); err != nil {
 			slog.Error("cancel vacations", "error", err)
-			b.notify(ctx, "⚠️ Отпуск не отменён")
+			b.chat.Notify(ctx, "⚠️ Отпуск не отменён")
 			return
 		}
-		b.notify(ctx, "🏖 Текущие и будущие отпуска отменены, напоминания снова идут")
+		b.chat.Notify(ctx, "🏖 Текущие и будущие отпуска отменены, напоминания снова идут")
 		return
 	}
 
 	start, end, err := parseVacation(args, today)
 	if err != nil {
-		b.notify(ctx, "Формат: /vacation 27.10-31.10 ("+html.EscapeString(err.Error())+")")
+		b.chat.Notify(ctx, "Формат: /vacation 27.10-31.10 ("+html.EscapeString(err.Error())+")")
 		return
 	}
 	if _, err := b.store.AddVacation(ctx, b.userID, start, end); err != nil {
 		slog.Error("add vacation", "error", err)
-		b.notify(ctx, "⚠️ Отпуск не сохранён")
+		b.chat.Notify(ctx, "⚠️ Отпуск не сохранён")
 		return
 	}
-	b.notify(ctx, fmt.Sprintf("🏖 Отпуск %s-%s: напоминаний не будет", start.Format("02.01.2006"), end.Format("02.01.2006")))
+	b.chat.Notify(ctx, fmt.Sprintf("🏖 Отпуск %s-%s: напоминаний не будет", start.Format("02.01.2006"), end.Format("02.01.2006")))
 }
 
 // parseVacation разбирает "ДД.ММ-ДД.ММ". Год - ближайший, при котором отпуск ещё не закончился:

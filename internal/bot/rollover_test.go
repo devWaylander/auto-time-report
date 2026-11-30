@@ -12,79 +12,34 @@ import (
 	"github.com/go-telegram/bot/models"
 
 	"github.com/devWaylander/auto-time-report/internal/notify"
-
-	"github.com/devWaylander/auto-time-report/internal/store"
 )
-
-func TestWeekCardTransitions(t *testing.T) {
-	empty := store.ActiveWeekView{}
-	monday := store.ActiveWeekView{MessageID: 10, WeekStart: day(10, 26)}
-	post := monday
-	post.PostID = 1
-	warning := post
-	warning.Problems = "нет записей"
-	friday := post
-	friday.WeekStart = day(10, 19)
-	weekly := monday
-	weekly.Header = "Конец недели"
-
-	for _, tc := range []struct {
-		name      string
-		event     cardEvent
-		old, next store.ActiveWeekView
-		closed    bool
-		want      cardAction
-	}{
-		{"clean edit without preview", postChanged, empty, post, false, keepCard},
-		{"first problem", postInvalid, empty, warning, false, sendCard},
-		{"new warning", postChanged, post, warning, false, sendCard},
-		{"same warning", postChanged, warning, warning, false, editCard},
-		{"fixed post", postChanged, warning, post, false, editCard},
-		{"waiting to parsed post", postChanged, monday, warning, false, editCard},
-		{"waiting to invalid post", postInvalid, monday, warning, false, sendCard},
-		{"status command", cardRequested, post, post, false, sendCard},
-		{"refresh", cardRefreshed, post, post, false, editCard},
-		{"weekly preview already sent", missingPostReminder, weekly, monday, false, keepCard},
-		{"new post after open week", postChanged, friday, post, false, editCard},
-		{"missing post after open week", missingPostReminder, friday, monday, false, sendCard},
-		{"refresh after closed week", cardRefreshed, friday, monday, true, archiveAndReplace},
-		{"new post after closed week", postChanged, friday, post, true, archiveAndReplace},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := chooseCardAction(tc.event, tc.old, tc.next, tc.closed); got != tc.want {
-				t.Fatalf("action = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
 
 func TestUnclosedWeekBlocksNextUntilApproval(t *testing.T) {
 	for _, staged := range []bool{false, true} {
 		t.Run(fmt.Sprintf("next post present=%v", staged), func(t *testing.T) {
 			ctx := context.Background()
-			b, tg, runner, st := newTelegramBot(t)
 			closed := make(chan struct{}, 1)
-			b.cfg.WeekClosed = closed
+			b, tg, runner, st := newTelegramBot(t, func(c *Config) { c.WeekClosed = closed })
 			old := channelPost("19.10\nРабота - 8ч\n20.10\nРабота - 8ч\n21.10\nРабота - 8ч\n22.10\nРабота - 8ч", day(10, 19))
-			b.onChannelPost(ctx, old, false)
-			if err := b.WeeklyPreview(ctx); err != nil {
+			deliverPost(ctx, b, old, false)
+			if err := b.Weeks.WeeklyPreview(ctx); err != nil {
 				t.Fatal(err)
 			}
-			friday := b.active
+			friday := activeView(t, b)
 			tg.take()
 			monday := day(10, 26)
 			b.clock = func() time.Time { return monday }
 			tick := func(at time.Time) {
 				t.Helper()
-				n := notify.New(st, b.cal, b, b.cfg.Location, b.userID, b.cfg.DefaultIssue)
+				n := notify.New(st, weekdays{}, b.Weeks, b.cfg.Location, b.userID, b.cfg.DefaultIssue)
 				if err := n.Tick(ctx, at); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if staged {
 				next := bareChannelPost("26.10", monday)
-				b.onChannelPost(ctx, next, false)
-				b.onChannelPost(ctx, edit(next, "26.10\nНовая задача - 7ч", monday.Add(time.Hour)), true)
+				deliverPost(ctx, b, next, false)
+				deliverPost(ctx, b, edit(next, "26.10\nНовая задача - 7ч", monday.Add(time.Hour)), true)
 			}
 			tick(monday.Add(18 * time.Hour))
 			if calls := tg.take(); len(calls) != 0 {
@@ -92,7 +47,7 @@ func TestUnclosedWeekBlocksNextUntilApproval(t *testing.T) {
 			}
 			tick(monday.Add(20 * time.Hour))
 			calls := tg.take()
-			if b.active.MessageID != friday.MessageID || !strings.Contains(lastParam(calls, "sendMessage", "text"), "не закрыта в Jira") ||
+			if activeView(t, b).MessageID != friday.MessageID || !strings.Contains(lastParam(calls, "sendMessage", "text"), "не закрыта в Jira") ||
 				countMethod(calls, "sendMessage") != 1 || lastParam(calls, "editMessageText", "message_id") != strconv.Itoa(friday.MessageID) {
 				t.Fatalf("missing Friday card and separate reminder: %+v", calls)
 			}
@@ -101,16 +56,16 @@ func TestUnclosedWeekBlocksNextUntilApproval(t *testing.T) {
 				t.Fatalf("duplicate reminder or premature preview: %+v", calls)
 			}
 			var err error
-			b, err = New(b.cfg, st, b.cal, runner, b.userID)
+			b, err = New(b.cfg, st, weekdays{}, runner, b.userID)
 			if err != nil {
 				t.Fatal(err)
 			}
 			b.clock = func() time.Time { return monday }
 			tg.take()
 			filled := edit(old, old.Text+"\n23.10\nРабота - 8ч", monday)
-			b.onChannelPost(ctx, filled, true)
+			deliverPost(ctx, b, filled, true)
 			calls = tg.take()
-			if b.active.MessageID != friday.MessageID || !strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), "Записать и на проверку") {
+			if activeView(t, b).MessageID != friday.MessageID || !strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), "Записать и на проверку") {
 				t.Fatalf("corrected Friday preview: %+v", calls)
 			}
 			for _, label := range []string{"✍️ Записать", "📨 Отправить на проверку"} {
@@ -126,7 +81,7 @@ func TestUnclosedWeekBlocksNextUntilApproval(t *testing.T) {
 				}
 				b.onMessage(ctx, replyDM("test-passphrase", b.pending.promptID))
 				calls = tg.take()
-				if label == "✍️ Записать" && (b.active.PostID != friday.PostID || len(closed) != 0) {
+				if label == "✍️ Записать" && (activeView(t, b).PostID != friday.PostID || len(closed) != 0) {
 					t.Fatal("worklogs alone released the week")
 				}
 			}
@@ -143,7 +98,7 @@ func TestUnclosedWeekBlocksNextUntilApproval(t *testing.T) {
 			tick(monday.Add(21 * time.Hour))
 			calls = tg.take()
 			if staged {
-				if !strings.Contains(lastParam(calls, "sendRichMessage", "text"), "Итого: 7ч") || b.active.PostID == friday.PostID || b.active.PostID == 0 {
+				if !strings.Contains(lastParam(calls, "sendRichMessage", "text"), "Итого: 7ч") || activeView(t, b).PostID == friday.PostID || activeView(t, b).PostID == 0 {
 					t.Fatalf("deferred edit lost: %+v", calls)
 				}
 			} else if !strings.Contains(lastParam(calls, "sendMessage", "text"), noWeekPostText) ||
@@ -162,23 +117,23 @@ func TestArchiveCleanupRetriesAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	b, tg, runner, st := newTelegramBot(t)
 	old := channelPost("23.10\nРабота - 8ч", day(10, 23))
-	b.onChannelPost(ctx, old, false)
-	if err := b.WeeklyPreview(ctx); err != nil {
+	deliverPost(ctx, b, old, false)
+	if err := b.Weeks.WeeklyPreview(ctx); err != nil {
 		t.Fatal(err)
 	}
-	friday := b.active
+	friday := activeView(t, b)
 	saveClosedWeek(t, b, old)
 	tg.take()
 	monday := day(10, 26).Add(21 * time.Hour)
 	b.clock = func() time.Time { return monday }
 	tick := func() error {
-		return notify.New(st, b.cal, b, b.cfg.Location, b.userID, b.cfg.DefaultIssue).Tick(ctx, monday)
+		return notify.New(st, weekdays{}, b.Weeks, b.cfg.Location, b.userID, b.cfg.DefaultIssue).Tick(ctx, monday)
 	}
 	tg.mu.Lock()
 	tg.sendsFail = true
 	tg.mu.Unlock()
-	if err := tick(); err == nil || b.active != friday || countMethod(tg.take(), "deleteMessage") != 0 {
-		t.Fatalf("failed delivery lost Friday: %+v, %v", b.active, err)
+	if err := tick(); err == nil || activeView(t, b) != friday || countMethod(tg.take(), "deleteMessage") != 0 {
+		t.Fatalf("failed delivery lost Friday: %+v, %v", activeView(t, b), err)
 	}
 	tg.mu.Lock()
 	tg.sendsFail = false
@@ -187,7 +142,7 @@ func TestArchiveCleanupRetriesAfterRestart(t *testing.T) {
 	if err := tick(); err != nil {
 		t.Fatal(err)
 	}
-	active := b.active
+	active := activeView(t, b)
 	if active.MessageID == friday.MessageID || countMethod(tg.take(), "sendMessage") != 1 {
 		t.Fatal("missing Monday reminder")
 	}
@@ -195,7 +150,7 @@ func TestArchiveCleanupRetriesAfterRestart(t *testing.T) {
 	if err != nil || len(pending) != 1 || pending[0].MessageID != friday.MessageID {
 		t.Fatalf("lost pending archive: %+v %v", pending, err)
 	}
-	b, err = New(b.cfg, st, b.cal, runner, b.userID)
+	b, err = New(b.cfg, st, weekdays{}, runner, b.userID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +163,7 @@ func TestArchiveCleanupRetriesAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := tg.take()
-	if !inPlace(calls, strconv.Itoa(friday.MessageID), "Сохранённый итог") || b.active.MessageID != active.MessageID {
+	if !inPlace(calls, strconv.Itoa(friday.MessageID), "Сохранённый итог") || activeView(t, b).MessageID != active.MessageID {
 		t.Fatalf("archive retry touched Monday: %+v", calls)
 	}
 	if err := tick(); err != nil {

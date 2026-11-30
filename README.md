@@ -205,17 +205,22 @@ dbmate для миграций запускается в контейнере, �
 ## Устройство
 
 ```
-cmd/bot          - точка входа
-cmd/vault        - создание зашифрованного хранилища доступов
-internal/parser  - пост недели → worklog'и по парам "задача + дата"
-internal/bot     - Telegram: канал, предпросмотр, кнопки, пароль-фраза, настройки
-internal/bot/weekcard - отрисовка текущих и архивных карточек для чата и Mini App
-internal/notify  - когда напоминать (только по локальной базе)
-internal/calendar - производственный календарь isdayoff.ru
-internal/corp    - всё корпоративное: хранилище, VPN через sidecar, отправка
-internal/jira    - клиент Jira и WorklogPRO
-internal/store   - SQLite
-docker/vpn       - VPN-sidecar: OpenVPN по запросу бота
+cmd/bot                - точка входа
+cmd/vault              - создание зашифрованного хранилища доступов
+internal/parser        - пост недели → worklog'и по парам "задача + дата"
+internal/bot           - команды Telegram, запрос пароль-фразы и запуск отправки
+internal/bot/week      - посты недели, активная карточка, напоминания и архив
+internal/bot/week/card - отрисовка текущих и архивных карточек для чата и Mini App
+internal/bot/miniapp   - HTTP-обработчик Mini App, проверка подписи Telegram и страница превью
+internal/bot/settings  - команды и кнопки настройки напоминаний и отпуска
+internal/bot/chat      - отправка и редактирование сообщений бота в Telegram
+internal/bot/widget    - тестовый запрос sendWidget
+internal/notify        - когда напоминать (только по локальной базе)
+internal/calendar      - производственный календарь isdayoff.ru
+internal/corp          - всё корпоративное: хранилище, VPN через sidecar, отправка
+internal/jira          - клиент Jira и WorklogPRO
+internal/store         - SQLite
+docker/vpn             - VPN-sidecar: OpenVPN по запросу бота
 ```
 
 Бот зависит от `internal/corp` только через интерфейс `bot.Runner`. Корпоративную часть можно вынести на отдельную машину (например, свой ноутбук), не переписывая бота.

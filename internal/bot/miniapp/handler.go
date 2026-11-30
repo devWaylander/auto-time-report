@@ -1,4 +1,5 @@
-package bot
+// Package miniapp обслуживает веб-превью недели внутри Telegram
+package miniapp
 
 import (
 	"bytes"
@@ -22,7 +23,8 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
-	"github.com/devWaylander/auto-time-report/internal/bot/weekcard"
+	"github.com/devWaylander/auto-time-report/internal/bot/week/card"
+	"github.com/devWaylander/auto-time-report/internal/secret"
 	"github.com/devWaylander/auto-time-report/internal/store"
 )
 
@@ -31,11 +33,11 @@ var miniAppHTML string
 
 var miniAppPage = template.Must(template.New("mini app").Parse(miniAppHTML))
 
-func (b *Bot) miniAppKeyboard(markup models.InlineKeyboardMarkup, postID int64, submit, archive bool) models.InlineKeyboardMarkup {
-	if b.cfg.MiniAppURL == nil {
+func Keyboard(urlBase *url.URL, markup models.InlineKeyboardMarkup, postID int64, submit, archive bool) models.InlineKeyboardMarkup {
+	if urlBase == nil {
 		return markup
 	}
-	u := *b.cfg.MiniAppURL
+	u := *urlBase
 	query := url.Values{"post": {strconv.FormatInt(postID, 10)}}
 	if submit {
 		query.Set("submit", "1")
@@ -49,9 +51,18 @@ func (b *Bot) miniAppKeyboard(markup models.InlineKeyboardMarkup, postID int64, 
 	return markup
 }
 
-// ServeMiniApp отдаёт страницу и загружает отчёт после проверки подписи Telegram
-func (b *Bot) ServeMiniApp(w http.ResponseWriter, r *http.Request) {
-	if b.cfg.MiniAppURL == nil || r.URL.Path != miniAppPath(b.cfg.MiniAppURL) {
+// Handler проверяет владельца и загружает текст выбранной карточки
+type Handler struct {
+	URL     *url.URL
+	Token   secret.String
+	OwnerID int64
+	Now     func() time.Time
+	Preview func(ctx context.Context, postID int64, archive, submit bool) (string, error)
+}
+
+// ServeHTTP отдаёт страницу и загружает отчёт после проверки подписи Telegram
+func (b *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if b.URL == nil || r.URL.Path != miniAppPath(b.URL) {
 		http.NotFound(w, r)
 		return
 	}
@@ -81,13 +92,13 @@ func miniAppPath(u *url.URL) string {
 	return u.Path
 }
 
-func (b *Bot) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
+func (b *Handler) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
 	if err != nil {
 		http.Error(w, "Не удалось проверить вход через Telegram", http.StatusBadRequest)
 		return
 	}
-	if !validMiniAppOwner(string(data), b.cfg.Token.Reveal(), b.cfg.OwnerID, b.now()) {
+	if !validMiniAppOwner(string(data), b.Token.Reveal(), b.OwnerID, b.Now()) {
 		http.Error(w, "Открой превью заново из чата с ботом", http.StatusUnauthorized)
 		return
 	}
@@ -99,7 +110,7 @@ func (b *Bot) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	text, err := b.miniAppPreview(ctx, postID, query.Get("archive") == "1", query.Get("submit") == "1")
+	text, err := b.Preview(ctx, postID, query.Get("archive") == "1", query.Get("submit") == "1")
 	if errors.Is(err, store.ErrNotFound) {
 		http.Error(w, "Предпросмотр устарел. Обнови статус в боте", http.StatusNotFound)
 		return
@@ -109,31 +120,14 @@ func (b *Bot) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Не удалось загрузить предпросмотр", http.StatusInternalServerError)
 		return
 	}
-	var card bytes.Buffer
-	if err := weekcard.WriteHTML(&card, text); err != nil {
+	var body bytes.Buffer
+	if err := card.WriteHTML(&body, text); err != nil {
 		slog.Error("render mini app preview", "error", err)
 		http.Error(w, "Не удалось показать предпросмотр", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(card.Bytes())
-}
-
-func (b *Bot) miniAppPreview(ctx context.Context, postID int64, archive, submit bool) (string, error) {
-	if archive {
-		week, err := b.store.WeekArchive(ctx, b.userID, b.cfg.ChannelID, postID)
-		return weekcard.FormatArchive(week.Text), err
-	}
-	post, err := b.workingWeekPost(ctx)
-	if err != nil {
-		return "", err
-	}
-	if post.ID != postID {
-		return "", store.ErrNotFound
-	}
-	week, err := b.loadWeekOf(ctx, post)
-	view := b.viewOf(ctx, week, err, submit, "")
-	return view.text, nil
+	_, _ = w.Write(body.Bytes())
 }
 
 func validMiniAppOwner(initData, token string, ownerID int64, now time.Time) bool {

@@ -1,4 +1,4 @@
-package bot
+package week
 
 import (
 	"context"
@@ -9,18 +9,18 @@ import (
 	"github.com/devWaylander/auto-time-report/internal/store"
 )
 
-func (b *Bot) unclosedWeek(ctx context.Context) (store.WeekPost, error) {
+func (b *Service) unclosedWeek(ctx context.Context) (store.WeekPost, error) {
 	return b.store.UnclosedWeek(ctx, b.userID, b.cfg.ChannelID, calendar.WeekStart(b.now()))
 }
 
 // RemindUnclosedWeek вызывается в срок обычного напоминания, до отметки о его доставке
-func (b *Bot) RemindUnclosedWeek(ctx context.Context) (bool, error) {
+func (b *Service) RemindUnclosedWeek(ctx context.Context) (bool, error) {
 	b.postMu.Lock()
 	defer b.postMu.Unlock()
 	return b.checkUnclosedWeek(ctx, false)
 }
 
-func (b *Bot) checkUnclosedWeek(ctx context.Context, refresh bool) (bool, error) {
+func (b *Service) checkUnclosedWeek(ctx context.Context, refresh bool) (bool, error) {
 	for {
 		post, err := b.unclosedWeek(ctx)
 		if errors.Is(err, store.ErrNotFound) {
@@ -36,7 +36,7 @@ func (b *Bot) checkUnclosedWeek(ctx context.Context, refresh bool) (bool, error)
 }
 
 // showUnclosedWeek держит карточку прошлой недели доступной до подтверждения её отправки
-func (b *Bot) showUnclosedWeek(ctx context.Context, post store.WeekPost, refresh bool) (bool, error) {
+func (b *Service) showUnclosedWeek(ctx context.Context, post store.WeekPost, refresh bool) (bool, error) {
 	week := b.postWeek(post)
 	w, loadErr := b.loadWeekOf(ctx, post)
 	if loadErr != nil && w.post.ID == 0 {
@@ -67,7 +67,7 @@ func (b *Bot) showUnclosedWeek(ctx context.Context, post store.WeekPost, refresh
 	}
 	if post.UnclosedNoticeID == 0 {
 		text := fmt.Sprintf("📝 Неделя с %s ещё не закрыта в Jira. Заверши отправку из её карточки.", week.Format("02.01"))
-		msg, err := b.send(ctx, text, statusKeyboard(postURL(post.ChatID, post.MessageID)))
+		msg, err := b.chat.Send(ctx, text, StatusKeyboard(postURL(post.ChatID, post.MessageID)))
 		if err != nil {
 			return true, err
 		}
@@ -81,7 +81,7 @@ func (b *Bot) showUnclosedWeek(ctx context.Context, post store.WeekPost, refresh
 }
 
 // archiveUnclosedWeek сохраняет итог на месте старой карточки и возобновляет обычное расписание
-func (b *Bot) archiveUnclosedWeek(ctx context.Context, post store.WeekPost, text string) error {
+func (b *Service) archiveUnclosedWeek(ctx context.Context, post store.WeekPost, text string) error {
 	cardID := 0
 	if b.active.PostID == post.ID {
 		cardID = b.active.MessageID
@@ -102,7 +102,7 @@ func (b *Bot) archiveUnclosedWeek(ctx context.Context, post store.WeekPost, text
 	return nil
 }
 
-func (b *Bot) resumeWaitingWeek(ctx context.Context) error {
+func (b *Service) resumeWaitingWeek(ctx context.Context) error {
 	post, err := b.workingWeekPost(ctx)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil

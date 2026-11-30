@@ -1,5 +1,5 @@
-// Package weekcard формирует недельные карточки для чата и Mini App
-package weekcard
+// Package card формирует недельные карточки для чата и Mini App
+package card
 
 import (
 	"fmt"

@@ -1,4 +1,4 @@
-package bot
+package week
 
 import (
 	"context"
@@ -11,7 +11,8 @@ import (
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
-	"github.com/devWaylander/auto-time-report/internal/bot/weekcard"
+	"github.com/devWaylander/auto-time-report/internal/bot/miniapp"
+	"github.com/devWaylander/auto-time-report/internal/bot/week/card"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/store"
 )
@@ -19,11 +20,11 @@ import (
 const (
 	botButtonText      = "🤖 В бота"
 	archiveButtonText  = "📋 Итог недели"
-	archiveStartPrefix = "week_"
+	ArchiveStartPrefix = "week_"
 )
 
 // syncWeekArchive сохраняет итог из подтверждённых записей и меняет кнопку поста под postMu
-func (b *Bot) syncWeekArchive(ctx context.Context, post store.WeekPost, view weekView, msg *models.Message) {
+func (b *Service) syncWeekArchive(ctx context.Context, post store.WeekPost, view weekView, msg *models.Message) {
 	if post.ID == 0 || post.ChatID != b.cfg.ChannelID {
 		return
 	}
@@ -37,15 +38,13 @@ func (b *Bot) syncWeekArchive(ctx context.Context, post store.WeekPost, view wee
 	b.syncBotButton(ctx, post, msg)
 }
 
-func (b *Bot) syncBotButton(ctx context.Context, post store.WeekPost, msg *models.Message) {
+func (b *Service) syncBotButton(ctx context.Context, post store.WeekPost, msg *models.Message) {
 	archived := post.ArchiveText != ""
 	if msg == nil && post.Workflow != "waiting" && (post.BotButtonBase == "" || post.BotButtonArchived == archived) {
 		return
 	}
-	b.mu.Lock()
-	off := b.buttonOff
-	b.mu.Unlock()
-	if off {
+
+	if b.buttonOff {
 		return
 	}
 	link, err := b.botLink(ctx)
@@ -53,7 +52,7 @@ func (b *Bot) syncBotButton(ctx context.Context, post store.WeekPost, msg *model
 		slog.Warn("bot link for post button", "error", err)
 		return
 	}
-	archiveLink := link + "?start=" + archiveStartPrefix + strconv.FormatInt(post.ID, 10)
+	archiveLink := link + "?start=" + ArchiveStartPrefix + strconv.FormatInt(post.ID, 10)
 	button := models.InlineKeyboardButton{Text: botButtonText, URL: link}
 	if archived {
 		button = models.InlineKeyboardButton{Text: archiveButtonText, URL: archiveLink}
@@ -82,9 +81,7 @@ func (b *Bot) syncBotButton(ctx context.Context, post store.WeekPost, msg *model
 		if err := b.editChannelMarkup(ctx, post.ChatID, post.MessageID, markup); err != nil {
 			slog.Warn("update bot button under week post", "error", err)
 			if strings.Contains(err.Error(), "message can't be edited") || strings.Contains(err.Error(), "not enough rights") {
-				b.mu.Lock()
 				b.buttonOff = true
-				b.mu.Unlock()
 			}
 			return
 		}
@@ -123,7 +120,7 @@ func stripWeekButtons(markup *models.InlineKeyboardMarkup, link, archiveLink str
 	return base, hasWorkButton, hasArchiveButton
 }
 
-func (b *Bot) removeOldWorkingButtons(ctx context.Context, current store.WeekPost) {
+func (b *Service) removeOldWorkingButtons(ctx context.Context, current store.WeekPost) {
 	buttons, err := b.store.WorkingChannelBotButtons(ctx, b.userID, current.ChatID, calendar.WeekStart(b.now()))
 	if err != nil {
 		slog.Warn("load working channel buttons", "error", err)
@@ -146,21 +143,21 @@ func (b *Bot) removeOldWorkingButtons(ctx context.Context, current store.WeekPos
 	}
 }
 
-func (b *Bot) editChannelMarkup(ctx context.Context, chatID, messageID int64, markup models.InlineKeyboardMarkup) error {
-	_, err := b.api.EditMessageReplyMarkup(ctx, &tgbot.EditMessageReplyMarkupParams{
+func (b *Service) editChannelMarkup(ctx context.Context, chatID, messageID int64, markup models.InlineKeyboardMarkup) error {
+	_, err := b.chat.API.EditMessageReplyMarkup(ctx, &tgbot.EditMessageReplyMarkupParams{
 		ChatID: chatID, MessageID: int(messageID), ReplyMarkup: markup,
 	})
 	if err != nil && !strings.Contains(err.Error(), "message is not modified") {
-		return errors.New(b.redact(err.Error()))
+		return errors.New(b.chat.Redact(err.Error()))
 	}
 	return nil
 }
 
-// sendWeekArchive открывает сохранённый итог конкретного поста из лички владельца
-func (b *Bot) sendWeekArchive(ctx context.Context, msg *models.Message, id string) {
+// OpenArchive открывает сохранённый итог конкретного поста из лички владельца
+func (b *Service) OpenArchive(ctx context.Context, msg *models.Message, id string) {
 	postID, err := strconv.ParseInt(id, 10, 64)
 	if err != nil || postID <= 0 {
-		b.notify(ctx, "Итог недели недоступен")
+		b.chat.Notify(ctx, "Итог недели недоступен")
 		return
 	}
 	b.postMu.Lock()
@@ -171,11 +168,11 @@ func (b *Bot) sendWeekArchive(ctx context.Context, msg *models.Message, id strin
 		if !errors.Is(err, store.ErrNotFound) {
 			slog.Error("load week archive", "error", err)
 		}
-		b.notify(ctx, "Итог недели недоступен")
+		b.chat.Notify(ctx, "Итог недели недоступен")
 		return
 	}
 	text, markup := b.weekArchiveView(postID, archive)
-	card, err := b.send(ctx, text, markup)
+	card, err := b.chat.Send(ctx, text, markup)
 	if err != nil {
 		slog.Error("send week archive", "error", err)
 		return
@@ -186,18 +183,34 @@ func (b *Bot) sendWeekArchive(ctx context.Context, msg *models.Message, id strin
 		return
 	}
 	b.finishWeekCards(ctx)
-	if err := b.deleteMessage(ctx, msg.Chat.ID, msg.ID); err != nil {
+	if err := b.chat.Delete(ctx, msg.Chat.ID, msg.ID); err != nil {
 		slog.Warn("delete archive command", "error", err)
 	}
 }
 
-func (b *Bot) weekArchiveView(postID int64, archive store.WeekArchive) (string, models.ReplyMarkup) {
+func (b *Service) weekArchiveView(postID int64, archive store.WeekArchive) (string, models.ReplyMarkup) {
 	row := append(postButton(postURL(b.cfg.ChannelID, archive.ChannelMessageID)),
 		models.InlineKeyboardButton{Text: "✖️ Скрыть", CallbackData: hideData})
-	text := weekcard.FormatArchive(archive.Text)
+	text := card.FormatArchive(archive.Text)
 	markup := models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{row}}
-	if weekcard.HasTable(text) {
-		markup = b.miniAppKeyboard(markup, postID, false, true)
+	if card.HasTable(text) {
+		markup = miniapp.Keyboard(b.cfg.MiniAppURL, markup, postID, false, true)
 	}
 	return text, markup
+}
+
+// botLink - ссылка на чат с ботом. Имя бота спрашивается у Telegram один раз
+func (b *Service) botLink(ctx context.Context) (string, error) {
+	if b.botURL != "" {
+		return b.botURL, nil
+	}
+	me, err := b.chat.API.GetMe(ctx)
+	if err != nil {
+		return "", errors.New(b.chat.Redact(err.Error()))
+	}
+	if me.Username == "" {
+		return "", errors.New("telegram returned no bot username")
+	}
+	b.botURL = "https://t.me/" + me.Username
+	return b.botURL, nil
 }

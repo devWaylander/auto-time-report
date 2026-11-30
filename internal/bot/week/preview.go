@@ -1,4 +1,4 @@
-package bot
+package week
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -14,7 +15,8 @@ import (
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
-	"github.com/devWaylander/auto-time-report/internal/bot/weekcard"
+	"github.com/devWaylander/auto-time-report/internal/bot/miniapp"
+	"github.com/devWaylander/auto-time-report/internal/bot/week/card"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/parser"
 	"github.com/devWaylander/auto-time-report/internal/store"
@@ -73,12 +75,12 @@ var errNoPost = errors.New("no week post")
 const noWeekPostText = "Поста текущей недели в канале пока нет"
 const emptyWeekPostText = "Пост недели найден, записей пока нет"
 
-func (b *Bot) currentWeekPost(ctx context.Context) (store.WeekPost, error) {
+func (b *Service) currentWeekPost(ctx context.Context) (store.WeekPost, error) {
 	return b.store.WeekPostForWeek(ctx, b.userID, calendar.WeekStart(b.now()))
 }
 
 // workingWeekPost определяет единственный пост, для которого разрешена запись в Jira
-func (b *Bot) workingWeekPost(ctx context.Context) (store.WeekPost, error) {
+func (b *Service) workingWeekPost(ctx context.Context) (store.WeekPost, error) {
 	post, err := b.unclosedWeek(ctx)
 	if errors.Is(err, store.ErrNotFound) {
 		return b.currentWeekPost(ctx)
@@ -87,7 +89,7 @@ func (b *Bot) workingWeekPost(ctx context.Context) (store.WeekPost, error) {
 }
 
 // loadWeek читает рабочий пост и сверяет его с уже записанным
-func (b *Bot) loadWeek(ctx context.Context) (weekState, error) {
+func (b *Service) loadWeek(ctx context.Context) (weekState, error) {
 	post, err := b.workingWeekPost(ctx)
 	if errors.Is(err, store.ErrNotFound) {
 		return weekState{}, errNoPost
@@ -99,7 +101,7 @@ func (b *Bot) loadWeek(ctx context.Context) (weekState, error) {
 }
 
 // loadWeekOf - то же для конкретного поста
-func (b *Bot) loadWeekOf(ctx context.Context, post store.WeekPost) (weekState, error) {
+func (b *Service) loadWeekOf(ctx context.Context, post store.WeekPost) (weekState, error) {
 	reference := b.now()
 	if !b.isCurrentWeek(post) {
 		reference = b.postWeek(post).AddDate(0, 0, 6)
@@ -141,19 +143,13 @@ func (b *Bot) loadWeekOf(ctx context.Context, post store.WeekPost) (weekState, e
 	return w, nil
 }
 
-// sendPreview присылает превью недели и сообщает, удалось ли его показать
-func (b *Bot) sendPreview(ctx context.Context, submit bool) bool {
+// SendPreview присылает превью недели и сообщает, удалось ли его показать
+func (b *Service) SendPreview(ctx context.Context, submit bool) bool {
 	if err := b.showPreview(ctx, submit, ""); err != nil {
 		slog.Error("send preview", "error", err)
 		return false
 	}
 	return true
-}
-
-func (b *Bot) buildPreview(ctx context.Context, submit bool) (string, models.ReplyMarkup) {
-	w, err := b.loadWeek(ctx)
-	v := b.viewOf(ctx, w, err, submit, "")
-	return v.text, v.markup
 }
 
 // weekView - сообщение о посте: превью с предупреждениями под ним или ошибки разбора
@@ -167,7 +163,7 @@ type weekView struct {
 }
 
 // viewOf собирает сообщение по результату loadWeek; header - строка над ним
-func (b *Bot) viewOf(ctx context.Context, w weekState, err error, submit bool, header string) weekView {
+func (b *Service) viewOf(ctx context.Context, w weekState, err error, submit bool, header string) weekView {
 	// Даже без превью оставляем "Обновить": поправил пост - нажал, не набирая команду заново
 	keys := previewKeys{Submit: submit, PostURL: postURL(w.post.ChatID, w.post.MessageID)}
 	withHeader := func(text string) string {
@@ -200,7 +196,7 @@ func (b *Bot) viewOf(ctx context.Context, w weekState, err error, submit bool, h
 		text += "\n\n" + problems
 	}
 	view := weekView{
-		text: withHeader(text), markup: b.miniAppKeyboard(previewKeyboard(keys), w.post.ID, submit, false), problems: problems, live: true,
+		text: withHeader(text), markup: miniapp.Keyboard(b.cfg.MiniAppURL, previewKeyboard(keys), w.post.ID, submit, false), problems: problems, live: true,
 		archiveKnown: !in.CalendarDown || in.Mismatch || in.Pending > 0,
 	}
 	if in.Complete() {
@@ -211,7 +207,7 @@ func (b *Bot) viewOf(ctx context.Context, w weekState, err error, submit bool, h
 }
 
 // warnings - предупреждения по разобранному посту: даты без записей и правки дней, уже записанных в Jira
-func (b *Bot) warnings(ctx context.Context, report parser.Report) string {
+func (b *Service) warnings(ctx context.Context, report parser.Report) string {
 	var parts []string
 	if warning := emptyDatesWarning(report); warning != "" {
 		parts = append(parts, warning)
@@ -224,12 +220,12 @@ func (b *Bot) warnings(ctx context.Context, report parser.Report) string {
 	return strings.Join(parts, "\n\n")
 }
 
-func (b *Bot) previewInput(ctx context.Context, w weekState) weekcard.Preview {
+func (b *Service) previewInput(ctx context.Context, w weekState) card.Preview {
 	dates := w.report.Dates()
 	from, to := calendar.WeekStart(dates[0]), calendar.WeekStart(dates[len(dates)-1]).AddDate(0, 0, 6)
 	today := b.today()
 
-	in := weekcard.Preview{
+	in := card.Preview{
 		Today: today, Unapproved: len(w.unapproved),
 		Requested: len(w.unapproved) == 0 && w.requestedWeeks[b.postWeek(w.post).Format(time.DateOnly)],
 	}
@@ -244,7 +240,7 @@ func (b *Bot) previewInput(ctx context.Context, w weekState) weekcard.Preview {
 		if err != nil {
 			in.CalendarDown = true
 		}
-		line := weekcard.Day{Date: d, Kind: kind, Vacation: kind != calendar.Off && b.onVacation(ctx, d)}
+		line := card.Day{Date: d, Kind: kind, Vacation: kind != calendar.Off && b.onVacation(ctx, d)}
 		for _, wl := range w.report.Worklogs {
 			if !sameDay(wl.Date, d) {
 				continue
@@ -290,7 +286,7 @@ func (b *Bot) previewInput(ctx context.Context, w weekState) weekcard.Preview {
 }
 
 // onVacation - день в отпуске из /vacation. Ошибка базы не мешает превью: день считается рабочим
-func (b *Bot) onVacation(ctx context.Context, d time.Time) bool {
+func (b *Service) onVacation(ctx context.Context, d time.Time) bool {
 	ok, err := b.store.OnVacation(ctx, b.userID, d)
 	if err != nil {
 		slog.Error("check vacation", "error", err)
@@ -361,9 +357,9 @@ func postButton(url string) []models.InlineKeyboardButton {
 	return []models.InlineKeyboardButton{{Text: "🔗 Пост", URL: url}}
 }
 
-// statusKeyboard - "Статус" под напоминаниями и итогом отправки: присылает свежее превью отдельным
+// StatusKeyboard - "Статус" под напоминаниями и итогом отправки: присылает свежее превью отдельным
 // сообщением. Рядом "Пост", если передана ссылка
-func statusKeyboard(postURL string) models.ReplyMarkup {
+func StatusKeyboard(postURL string) models.ReplyMarkup {
 	row := append([]models.InlineKeyboardButton{{Text: "📊 Статус", CallbackData: viewNew}}, postButton(postURL)...)
 	return models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{row}}
 }
@@ -379,7 +375,7 @@ func postURL(chatID, messageID int64) string {
 }
 
 // weekChannelURL открывает последний пост или сам канал, если бот ещё не видел постов
-func (b *Bot) weekChannelURL(ctx context.Context) string {
+func (b *Service) weekChannelURL(ctx context.Context) string {
 	post, err := b.store.LatestWeekPostInChannel(ctx, b.userID, b.cfg.ChannelID)
 	if err == nil {
 		if link := postURL(post.ChatID, post.MessageID); link != "" {
@@ -389,9 +385,9 @@ func (b *Bot) weekChannelURL(ctx context.Context) string {
 		slog.Warn("load last post for channel link", "error", err)
 	}
 
-	chat, err := b.api.GetChat(ctx, &tgbot.GetChatParams{ChatID: b.cfg.ChannelID})
+	chat, err := b.chat.API.GetChat(ctx, &tgbot.GetChatParams{ChatID: b.cfg.ChannelID})
 	if err != nil {
-		slog.Warn("load channel link", "error", b.redact(err.Error()))
+		slog.Warn("load channel link", "error", b.chat.Redact(err.Error()))
 		return ""
 	}
 	if chat == nil {
@@ -414,112 +410,93 @@ func hashText(s string) string {
 	return hex.EncodeToString(sum[:5])
 }
 
-// DailyReminder сообщает об отсутствии поста текущей недели или записей за сегодня
-func (b *Bot) DailyReminder(ctx context.Context, date time.Time) error {
-	b.postMu.Lock()
-	defer b.postMu.Unlock()
-	if !sameDay(date, b.today()) {
-		return nil
+func (b *Service) PreviewText(ctx context.Context, postID int64, archive, submit bool) (string, error) {
+	if archive {
+		week, err := b.store.WeekArchive(ctx, b.userID, b.cfg.ChannelID, postID)
+		return card.FormatArchive(week.Text), err
 	}
-	if handled, err := b.checkUnclosedWeek(ctx, false); handled || err != nil {
-		return err
-	}
-	week := calendar.WeekStart(date)
-	post, err := b.store.WeekPostForWeek(ctx, b.userID, week)
-	if errors.Is(err, store.ErrNotFound) {
-		view := b.viewOf(ctx, weekState{}, errNoPost, false, "")
-		view.text = "📝 " + view.text
-		return b.showActive(ctx, missingPostReminder, view, store.ActiveWeekView{WeekStart: week})
-	}
+	post, err := b.workingWeekPost(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
-	// Пост мог прийти после проверки в планировщике
-	if report, parseErr := parser.Parse(post.Text, b.cfg.DefaultIssue, date); parseErr == nil && report.DayTotal(date) > 0 {
-		return nil
+	if post.ID != postID {
+		return "", store.ErrNotFound
 	}
-	message, err := b.send(ctx, fmt.Sprintf("📝 В посте недели отсутствуют записи за сегодня (%s %s)",
-		strings.ToLower(calendar.ShortWeekday(date.Weekday())), date.Format("02.01")), statusKeyboard(postURL(post.ChatID, post.MessageID)))
-	if err != nil {
-		return err
-	}
-	if err := b.store.SaveDailyReminderMessage(context.WithoutCancel(ctx), b.userID, date, message.ID); err != nil {
-		if b.retireMessage(ctx, message.ID, "Напоминание будет отправлено повторно") {
-			return err
-		}
-		slog.Error("save daily reminder message", "error", err)
-	}
-	return nil
+	week, err := b.loadWeekOf(ctx, post)
+	view := b.viewOf(ctx, week, err, submit, "")
+	return view.text, nil
 }
 
-// ReconcileMessages повторяет уборку после сбоя или перезапуска бота
-func (b *Bot) ReconcileMessages(ctx context.Context) {
-	b.postMu.Lock()
-	defer b.postMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	b.finishWeekCards(ctx)
-	posts, err := b.store.PendingArchiveButtons(ctx, b.userID, b.cfg.ChannelID)
-	if err != nil {
-		slog.Warn("load pending archive buttons", "error", err)
+// emptyDatesWarning - предупреждение о датах без записей. Это не ошибка: день может быть ещё не дописан
+func emptyDatesWarning(report parser.Report) string {
+	dates := make([]string, len(report.EmptyDates))
+	for i, d := range report.EmptyDates {
+		dates[i] = d.Format("02.01")
 	}
-	for _, post := range posts {
-		b.syncBotButton(ctx, post, nil)
+	switch len(dates) {
+	case 0:
+		return ""
+	case 1:
+		return fmt.Sprintf("⚠️ %s: дата есть, записей под ней нет", dates[0])
+	default:
+		return fmt.Sprintf("⚠️ %s: даты есть, записей под ними нет", strings.Join(dates, ", "))
 	}
-	if err := b.resumeWaitingWeek(ctx); err != nil {
-		slog.Warn("resume waiting week", "error", err)
-	}
+}
 
-	now := b.now()
-	week := calendar.WeekStart(now)
-	for _, start := range []time.Time{week, week.AddDate(0, 0, -7)} {
-		reminders, err := b.store.DailyReminderMessages(ctx, b.userID, start, start.AddDate(0, 0, 6))
-		if err != nil {
-			slog.Warn("load daily reminder messages", "error", err)
-			return
-		}
-		if len(reminders) == 0 {
-			continue
-		}
-		post, err := b.store.WeekPostForWeek(ctx, b.userID, start)
-		if err != nil {
-			if !errors.Is(err, store.ErrNotFound) {
-				slog.Warn("load week for daily reminders", "error", err)
+// changedSubmitted предупреждает о правках в днях, которые уже записаны в Jira: бот их не перезаписывает
+func (b *Service) changedSubmitted(ctx context.Context, report parser.Report) (string, error) {
+	// Берём целые недели: удалённый крайний день тоже должен попасть в проверку
+	dates := report.Dates()
+	from, to := calendar.WeekStart(dates[0]), calendar.WeekStart(dates[len(dates)-1]).AddDate(0, 0, 6)
+	subs, err := b.store.SubmissionsBetween(ctx, b.userID, from, to)
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	for _, s := range subs {
+		var found *parser.Worklog
+		for i, w := range report.Worklogs {
+			if w.IssueKey == s.IssueKey && sameDay(w.Date, s.WorkDate) {
+				found = &report.Worklogs[i]
+				break
 			}
-			continue
 		}
-		if report, err := parser.Parse(post.Text, b.cfg.DefaultIssue, now); err == nil {
-			b.retireResolvedDailyReminders(ctx, report, reminders)
+		where := "в Jira"
+		if s.Manual {
+			where = "в Jira вручную"
 		}
-	}
-}
-
-// removeResolvedDailyReminders убирает напоминания за заполненные даты, вызывать под postMu
-func (b *Bot) removeResolvedDailyReminders(ctx context.Context, report parser.Report, week time.Time) {
-	reminders, err := b.store.DailyReminderMessages(ctx, b.userID, week, week.AddDate(0, 0, 6))
-	if err != nil {
-		slog.Warn("load daily reminder messages", "error", err)
-		return
-	}
-	b.retireResolvedDailyReminders(ctx, report, reminders)
-}
-
-func (b *Bot) retireResolvedDailyReminders(ctx context.Context, report parser.Report, reminders []store.DailyReminderMessage) {
-	for _, reminder := range reminders {
-		date := time.Date(reminder.Date.Year(), reminder.Date.Month(), reminder.Date.Day(), 0, 0, 0, 0, b.cfg.Location)
-		if report.DayTotal(date) == 0 {
-			continue
-		}
-		if !b.retireMessage(ctx, reminder.MessageID, "Записи за "+date.Format("02.01")+" добавлены") {
-			continue
-		}
-		if err := b.store.ClearDailyReminderMessage(context.WithoutCancel(ctx), b.userID, reminder); err != nil {
-			slog.Warn("forget daily reminder message", "error", err)
+		switch {
+		case found == nil:
+			lines = append(lines, fmt.Sprintf("• %s %s: %s %s, а из поста запись пропала",
+				s.WorkDate.Format("02.01"), s.IssueKey, where, parser.FormatDuration(s.Duration)))
+		case found.Duration() != s.Duration:
+			lines = append(lines, fmt.Sprintf("• %s %s: %s %s, в посте теперь %s",
+				s.WorkDate.Format("02.01"), s.IssueKey, where, parser.FormatDuration(s.Duration), parser.FormatDuration(found.Duration())))
 		}
 	}
+	if len(lines) == 0 {
+		return "", nil
+	}
+	return "⚠️ Изменены дни, уже записанные в Jira. Бот их не перезаписывает, правка вручную в календаре WorklogPRO:\n" +
+		strings.Join(lines, "\n"), nil
 }
 
-// WeeklyPreview - напоминание notify: превью недели с кнопками
-func (b *Bot) WeeklyPreview(ctx context.Context) error {
-	return b.showPreview(ctx, true, "🗓 Конец рабочей недели, подготовлен предпросмотр перед отправкой")
+// Сколько ошибок разбора показывать: сообщение Telegram ограничено 4096 символами
+const maxShownErrors = 25
+
+func formatParseErrors(err error) string {
+	all := strings.Split(err.Error(), "\n")
+	var lines []string
+	for i, line := range all {
+		if i == maxShownErrors {
+			lines = append(lines, fmt.Sprintf("… и ещё %d", len(all)-maxShownErrors))
+			break
+		}
+		lines = append(lines, "• "+html.EscapeString(line))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func sameDay(a, b time.Time) bool {
+	return a.Format("2006-01-02") == b.Format("2006-01-02")
 }

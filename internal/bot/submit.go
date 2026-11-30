@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/week"
 	"github.com/devWaylander/auto-time-report/internal/corp"
 	"github.com/devWaylander/auto-time-report/internal/jira"
 	"github.com/devWaylander/auto-time-report/internal/parser"
@@ -28,58 +28,21 @@ type pendingSubmit struct {
 	expires  time.Time
 }
 
-func parseSubmitData(data string) (postID int64, hash string, approve bool, err error) {
-	parts := strings.Split(strings.TrimPrefix(data, submitPrefix), ":")
-	if len(parts) != 3 || (parts[2] != "0" && parts[2] != "1") {
-		return 0, "", false, fmt.Errorf("bad submit data %q", data)
-	}
-	postID, err = strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		return 0, "", false, fmt.Errorf("bad submit data %q", data)
-	}
-	return postID, parts[1], parts[2] == "1", nil
+func (b *Bot) SubmissionRefusal() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.refusalLocked()
 }
 
-func (b *Bot) onSubmitButton(ctx context.Context, cq *models.CallbackQuery, messageID int) {
-	postID, hash, approve, err := parseSubmitData(cq.Data)
-	if err != nil {
-		b.answer(ctx, cq, "Кнопка устарела", false)
-		return
-	}
-
-	b.postMu.Lock()
-	defer b.postMu.Unlock()
-	if messageID == 0 || messageID != b.active.MessageID {
-		b.answer(ctx, cq, "Предпросмотр устарел", false)
-		return
-	}
-
-	b.mu.Lock()
-	refusal := b.refusalLocked()
-	b.mu.Unlock()
-	if refusal != "" {
-		b.answer(ctx, cq, refusal, true)
-		return
-	}
-
-	post, err := b.workingWeekPost(ctx)
-	if err != nil || post.ID != postID || hashText(post.Text) != hash {
-		b.answer(ctx, cq, "Пост изменился, свежий предпросмотр ниже", false)
-		if err := b.showPreviewLocked(ctx, true, cardRequested, ""); err != nil {
-			slog.Error("refresh submit preview", "error", err)
-		}
-		return
-	}
-	b.answer(ctx, cq, "", false)
-
-	prompt, err := b.api.SendMessage(ctx, &tgbot.SendMessageParams{
+func (b *Bot) PromptSubmission(ctx context.Context, postID int64, hash string, approve bool) {
+	prompt, err := b.chat.API.SendMessage(ctx, &tgbot.SendMessageParams{
 		ChatID: b.cfg.OwnerID,
 		Text: "🔑 Ожидается пароль-фраза ответом на это сообщение в течение двух минут\n\n" +
 			"Если кнопку никто не нажимал - фразу не отправлять",
 		ReplyMarkup: models.ForceReply{ForceReply: true, InputFieldPlaceholder: "пароль-фраза"},
 	})
 	if err != nil {
-		slog.Error("send passphrase prompt", "error", b.redact(err.Error()))
+		slog.Error("send passphrase prompt", "error", b.chat.Redact(err.Error()))
 		return
 	}
 
@@ -93,7 +56,7 @@ func (b *Bot) onSubmitButton(ctx context.Context, cq *models.CallbackQuery, mess
 	b.mu.Unlock()
 	if old != nil {
 		// Повторное нажатие: ждём только последнюю фразу, прежний запрос не должен висеть в чате
-		if err := b.deleteMessage(ctx, b.cfg.OwnerID, old.promptID); err != nil {
+		if err := b.chat.Delete(ctx, b.cfg.OwnerID, old.promptID); err != nil {
 			slog.Error("delete passphrase prompt", "error", err)
 		}
 	}
@@ -113,10 +76,10 @@ func (b *Bot) expirePending(p *pendingSubmit) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := b.deleteMessage(ctx, b.cfg.OwnerID, p.promptID); err != nil {
+	if err := b.chat.Delete(ctx, b.cfg.OwnerID, p.promptID); err != nil {
 		slog.Error("delete passphrase prompt", "error", err)
 	}
-	b.notify(ctx, "⌛ Время на пароль-фразу истекло, нужна повторная отправка")
+	b.chat.Notify(ctx, "⌛ Время на пароль-фразу истекло, нужна повторная отправка")
 }
 
 // refusalLocked - причина не начинать отправку; вызывать под b.mu
@@ -164,22 +127,22 @@ func (b *Bot) takePassphrase(ctx context.Context, msg *models.Message) bool {
 	b.mu.Unlock()
 
 	passphrase := []byte(msg.Text)
-	deleteErr := b.deleteMessage(ctx, msg.Chat.ID, msg.ID)
-	if err := b.deleteMessage(ctx, b.cfg.OwnerID, p.promptID); err != nil {
+	deleteErr := b.chat.Delete(ctx, msg.Chat.ID, msg.ID)
+	if err := b.chat.Delete(ctx, b.cfg.OwnerID, p.promptID); err != nil {
 		slog.Error("delete passphrase prompt", "error", err)
 	}
 	if deleteErr != nil {
 		slog.Error("delete passphrase message", "error", deleteErr)
-		b.notify(ctx, "⚠️ Сообщение с пароль-фразой не удалилось - необходимо удалить вручную прямо сейчас!")
+		b.chat.Notify(ctx, "⚠️ Сообщение с пароль-фразой не удалилось - необходимо удалить вручную прямо сейчас!")
 	}
 
 	switch {
 	case expired:
 		clear(passphrase)
-		b.notify(ctx, "⌛ Время на пароль-фразу истекло, нужна повторная отправка")
+		b.chat.Notify(ctx, "⌛ Время на пароль-фразу истекло, нужна повторная отправка")
 	case refusal != "":
 		clear(passphrase)
-		b.notify(ctx, refusal)
+		b.chat.Notify(ctx, refusal)
 	default:
 		b.runSubmit(ctx, *p, passphrase)
 	}
@@ -192,13 +155,13 @@ func (b *Bot) cancelPending(ctx context.Context) {
 	b.pending = nil
 	b.mu.Unlock()
 	if p == nil {
-		b.notify(ctx, "Нечего отменять")
+		b.chat.Notify(ctx, "Нечего отменять")
 		return
 	}
-	if err := b.deleteMessage(ctx, b.cfg.OwnerID, p.promptID); err != nil {
+	if err := b.chat.Delete(ctx, b.cfg.OwnerID, p.promptID); err != nil {
 		slog.Error("delete passphrase prompt", "error", err)
 	}
-	b.notify(ctx, "Отменено, пароль-фраза больше не ожидается")
+	b.chat.Notify(ctx, "Отменено, пароль-фраза больше не ожидается")
 }
 
 func isCancel(text string) bool {
@@ -219,7 +182,7 @@ func (b *Bot) runSubmit(ctx context.Context, p pendingSubmit, passphrase []byte)
 	// Запись в базу не отменяем даже при остановке бота: worklog уже в Jira, бот обязан о нём помнить
 	dbCtx := context.WithoutCancel(ctx)
 
-	status, err := b.send(ctx, "⏳ Отправка…", nil)
+	status, err := b.chat.Send(ctx, "⏳ Отправка…", nil)
 	if err != nil {
 		slog.Error("send status", "error", err)
 		return
@@ -227,19 +190,13 @@ func (b *Bot) runSubmit(ctx context.Context, p pendingSubmit, passphrase []byte)
 	// Шаги отправки дублируются в лог: если Telegram недоступен, по логу видно, докуда дошло
 	progress := func(text string) {
 		slog.Info("submit", "step", text)
-		b.edit(ctx, status.ID, html.EscapeString(text), nil)
+		b.chat.EditOrLog(ctx, status.ID, html.EscapeString(text), nil)
 	}
 
-	w, err := b.loadWeek(ctx)
-	if err != nil || w.post.ID != p.postID || hashText(w.post.Text) != p.hash {
+	post, job, err := b.Weeks.PrepareSubmission(ctx, p.postID, p.hash, p.approve)
+	if err != nil {
 		progress("Пост изменился после предпросмотра, ничего не отправлено. Свежий предпросмотр - /submit")
 		return
-	}
-	job := corp.Job{RequestApproval: p.approve, KnownPeriods: w.unapproved}
-	for _, wl := range w.pendingWorklogs() {
-		job.Worklogs = append(job.Worklogs, corp.WorklogJob{
-			IssueKey: wl.IssueKey, Date: wl.Date, Duration: wl.Duration(), Comment: wl.Comment(),
-		})
 	}
 	if len(job.Worklogs) == 0 && (!p.approve || len(job.KnownPeriods) == 0) {
 		progress("Нечего отправлять: всё уже в Jira")
@@ -250,7 +207,7 @@ func (b *Bot) runSubmit(ctx context.Context, p pendingSubmit, passphrase []byte)
 		Progress: progress,
 		Created: func(r corp.WorklogResult) error {
 			_, err := b.store.SaveSubmission(dbCtx, store.Submission{
-				UserID: b.userID, WeekPostID: w.post.ID, IssueKey: r.Job.IssueKey, WorkDate: r.Job.Date,
+				UserID: b.userID, WeekPostID: post.ID, IssueKey: r.Job.IssueKey, WorkDate: r.Job.Date,
 				Duration: r.Job.Duration, Comment: r.Job.Comment, WorklogID: r.WorklogID, PeriodID: r.PeriodID,
 			})
 			return err
@@ -259,7 +216,7 @@ func (b *Bot) runSubmit(ctx context.Context, p pendingSubmit, passphrase []byte)
 			// Запоминаем, чтобы превью считало день записанным и не звало в VPN ради него снова.
 			// Не вышло - не страшно: при следующей отправке бот найдёт его в Jira заново
 			_, err := b.store.SaveSubmission(dbCtx, store.Submission{
-				UserID: b.userID, WeekPostID: w.post.ID, IssueKey: r.Job.IssueKey, WorkDate: r.Job.Date,
+				UserID: b.userID, WeekPostID: post.ID, IssueKey: r.Job.IssueKey, WorkDate: r.Job.Date,
 				Duration: r.InJira, Manual: true,
 			})
 			if err != nil {
@@ -290,11 +247,11 @@ func (b *Bot) runSubmit(ctx context.Context, p pendingSubmit, passphrase []byte)
 	}
 	slog.Info("submit finished", "created", created, "approved", len(outcome.Approved))
 	progress("Отправка завершена, итог ниже")
-	if _, err := b.send(dbCtx, renderOutcome(outcome, runErr), statusKeyboard("")); err != nil {
+	if _, err := b.chat.Send(dbCtx, renderOutcome(outcome, runErr), week.StatusKeyboard("")); err != nil {
 		slog.Error("send outcome", "error", err)
 	}
 	// В Jira теперь другое: живое сообщение поста показывает свежее состояние
-	b.refreshLive(dbCtx, w.post)
+	b.Weeks.RefreshAfterSubmit(dbCtx, post)
 }
 
 func isAuthError(err error) bool {
@@ -361,8 +318,8 @@ func (b *Bot) cmdUnlock(ctx context.Context) {
 	b.locked = false
 	b.mu.Unlock()
 	if !was {
-		b.notify(ctx, "Блокировки нет")
+		b.chat.Notify(ctx, "Блокировки нет")
 		return
 	}
-	b.notify(ctx, "🔓 Блокировка снята. При новой ошибке доступа отправка снова заблокируется")
+	b.chat.Notify(ctx, "🔓 Блокировка снята. При новой ошибке доступа отправка снова заблокируется")
 }

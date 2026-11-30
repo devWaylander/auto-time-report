@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"github.com/devWaylander/auto-time-report/internal/notify"
 	"github.com/devWaylander/auto-time-report/internal/secret"
 	"github.com/devWaylander/auto-time-report/internal/store"
+	"github.com/devWaylander/auto-time-report/internal/store/storetest"
 )
 
 // apiCall - один запрос бота к Bot API
@@ -185,28 +187,44 @@ func (r *fakeRunner) Run(_ context.Context, passphrase []byte, job corp.Job, hoo
 	return out, nil
 }
 
-func newTelegramBot(t *testing.T) (*Bot, *fakeTelegram, *fakeRunner, *store.Store) {
+func testBotConfig(t *testing.T) (Config, *store.Store, int64) {
+	t.Helper()
+	st, err := store.Open(context.Background(), storetest.NewDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	u, err := st.EnsureUser(context.Background(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Config{Token: "123:secret-token", OwnerID: 42, ChannelID: -100, DefaultIssue: "ABC-1", Location: tz}, st, u.ID
+}
+
+func newTelegramBot(t *testing.T, options ...func(*Config)) (*Bot, *fakeTelegram, *fakeRunner, *store.Store) {
 	t.Helper()
 	tg := &fakeTelegram{}
 	srv := httptest.NewServer(tg)
 	t.Cleanup(srv.Close)
 
-	base, st := newTestBot(t, nil)
+	cfg, st, userID := testBotConfig(t)
 	runner := &fakeRunner{}
-	cfg := base.cfg
 	cfg.ServerURL = srv.URL
-	b, err := New(cfg, st, base.cal, runner, base.userID)
+	for _, opt := range options {
+		opt(&cfg)
+	}
+	b, err := New(cfg, st, weekdays{}, runner, userID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.clock = fixedClock
-	// Имя бота как будто уже спросили у Telegram: getMe не мешается в проверках вызовов
-	b.botURL = testBotURL
 	tg.take()
 	return b, tg, runner, st
 }
 
 var nextMessageID = 100
+
+func withLinkedChannel(c *Config) { c.ChannelID = -1001234567890 }
 
 const testBotURL = "https://t.me/bot"
 
@@ -255,10 +273,12 @@ func TestChannelNotesDoNotReplaceWeekPost(t *testing.T) {
 	monday := day(10, 19)
 
 	week := channelPost("19.10\nРабота - 8ч", monday)
-	b.onChannelPost(ctx, week, false)
+	deliverPost(ctx, b, week, false)
 	if latestText(t, b) != week.Text {
 		t.Fatal("week post not accepted")
 	}
+
+	tg.take()
 
 	// Заметки: ключ отдельной строкой, дата посреди недели, обычный текст
 	for _, note := range []string{
@@ -266,7 +286,7 @@ func TestChannelNotesDoNotReplaceWeekPost(t *testing.T) {
 		"21.10\nСозвон с командой - 1ч",
 		"Купить молоко",
 	} {
-		b.onChannelPost(ctx, channelPost(note, day(10, 21)), false)
+		deliverPost(ctx, b, channelPost(note, day(10, 21)), false)
 	}
 	if latestText(t, b) != week.Text {
 		t.Fatalf("a note replaced the week post: %q", latestText(t, b))
@@ -276,7 +296,7 @@ func TestChannelNotesDoNotReplaceWeekPost(t *testing.T) {
 	}
 
 	// Правка известного поста принимается, ошибки в ней - сообщением
-	b.onChannelPost(ctx, edit(week, "19.10\nРабота", day(10, 20)), true)
+	deliverPost(ctx, b, edit(week, "19.10\nРабота", day(10, 20)), true)
 	if latestText(t, b) != "19.10\nРабота" {
 		t.Fatal("edit of the week post was not saved")
 	}
@@ -284,17 +304,18 @@ func TestChannelNotesDoNotReplaceWeekPost(t *testing.T) {
 	if texts := tg.sent(calls); len(texts) != 1 || !strings.Contains(texts[0], "ошибки") {
 		t.Fatalf("expected one error message, got %q", texts)
 	}
-	if markup := lastParam(calls, "sendMessage", "reply_markup"); !strings.Contains(markup, viewStatus) {
+	if markup := lastParam(calls, "sendMessage", "reply_markup"); !strings.Contains(markup, "v:status") {
 		t.Errorf("error message has no refresh button: %s", markup)
 	}
 }
 
 // liveID - активное сообщение, пусто если его нет
-func liveID(b *Bot) string {
-	if b.active.MessageID == 0 {
+func liveID(t *testing.T, b *Bot) string {
+	id := activeView(t, b).MessageID
+	if id == 0 {
 		return ""
 	}
-	return fmt.Sprint(b.active.MessageID)
+	return strconv.Itoa(id)
 }
 
 // inPlace - сообщение messageID обновлено на месте: ни новых, ни удалённых сообщений
@@ -316,10 +337,10 @@ func TestLiveMessage(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
 	week := channelPost("19.10\nРабота - 8ч", day(10, 19))
-	b.onChannelPost(ctx, week, false)
+	deliverPost(ctx, b, week, false)
 	tg.take()
 	editTo := func(text string) []apiCall {
-		b.onChannelPost(ctx, edit(week, text, day(10, 20)), true)
+		deliverPost(ctx, b, edit(week, text, day(10, 20)), true)
 		return tg.take()
 	}
 	press := func(data, messageID string) []apiCall {
@@ -338,7 +359,7 @@ func TestLiveMessage(t *testing.T) {
 	// /status становится живым, правка обновляет его на месте
 	b.onMessage(ctx, dm("/status"))
 	tg.take()
-	a := liveID(b)
+	a := liveID(t, b)
 	if calls := editTo("19.10\nРабота - 3ч"); !inPlace(calls, a, "3ч") {
 		t.Fatalf("/status was not updated by the edit: %+v", calls)
 	}
@@ -348,7 +369,7 @@ func TestLiveMessage(t *testing.T) {
 		t.Fatalf("new problem did not come as a new message: %+v", calls)
 	}
 	// Та же проблема при следующей правке - обновление на месте
-	c := liveID(b)
+	c := liveID(t, b)
 	if calls := editTo("19.10\nРабота - 4ч\n\n20.10"); !inPlace(calls, c, "4ч") {
 		t.Fatalf("unchanged problem was not updated in place: %+v", calls)
 	}
@@ -357,12 +378,12 @@ func TestLiveMessage(t *testing.T) {
 	if !replaced(calls, c, "ошибки") {
 		t.Fatalf("parse error did not come as a new message: %+v", calls)
 	}
-	e := liveID(b)
+	e := liveID(t, b)
 	if markup := lastParam(calls, "sendMessage", "reply_markup"); markup == "" {
 		t.Fatal("error message has no buttons")
 	}
 	// "Обновить" на нём пересчитывает его на месте, а исправление ставит туда статус
-	if calls := press(viewStatus, e); !inPlace(calls, e, "ошибки") || liveID(b) != e {
+	if calls := press("v:status", e); !inPlace(calls, e, "ошибки") || liveID(t, b) != e {
 		t.Fatalf("refresh of the error message: %+v", calls)
 	}
 	if calls := editTo("19.10\nРабота - 8ч"); !inPlace(calls, e, "Неделя") {
@@ -376,9 +397,9 @@ func TestLiveMessage(t *testing.T) {
 	}) {
 		t.Fatalf("previous live message not deleted: %+v", calls)
 	}
-	s := liveID(b)
+	s := liveID(t, b)
 	calls = editTo("19.10\nРабота - 6ч")
-	if !inPlace(calls, s, "6ч") || !strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), submitPrefix) {
+	if !inPlace(calls, s, "6ч") || !strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), "s:") {
 		t.Fatalf("submit preview lost its mode: %+v", calls)
 	}
 	// Сообщение удалили в чате: бот перестаёт его вести, следующая проблема придёт новым сообщением
@@ -386,7 +407,7 @@ func TestLiveMessage(t *testing.T) {
 	tg.editsFail = true
 	tg.mu.Unlock()
 	editTo("19.10\nРабота - 5ч")
-	if liveID(b) != "" {
+	if liveID(t, b) != "" {
 		t.Fatal("deleted message is still live")
 	}
 	calls = editTo("19.10\nРабота")
@@ -399,11 +420,11 @@ func TestLiveMessage(t *testing.T) {
 	// "Скрыть" убирает сообщение, и бот его больше не трогает
 	b.onMessage(ctx, dm("/submit"))
 	tg.take()
-	hidden := liveID(b)
+	hidden := liveID(t, b)
 	tg.mu.Lock()
 	tg.deletesFail = true
 	tg.mu.Unlock()
-	calls = press(hideData, hidden)
+	calls = press("x", hidden)
 	if lastParam(calls, "editMessageText", "message_id") != hidden ||
 		lastParam(calls, "editMessageText", "text") != "Сообщение скрыто" ||
 		lastParam(calls, "editMessageText", "reply_markup") != `{"inline_keyboard":[]}` {
@@ -430,12 +451,12 @@ func TestOldWeekEditsAreIgnored(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
 	old := channelPost("19.10\nРабота - 8ч", day(10, 19))
-	b.onChannelPost(ctx, old, false)
+	deliverPost(ctx, b, old, false)
 	saveClosedWeek(t, b, old)
 	b.clock = func() time.Time { return day(10, 28) }
-	b.onChannelPost(ctx, channelPost("26.10\nРабота - 8ч", day(10, 26)), false)
+	deliverPost(ctx, b, channelPost("26.10\nРабота - 8ч", day(10, 26)), false)
 	tg.take()
-	b.onChannelPost(ctx, edit(old, "19.10\nРабота", day(10, 27)), true)
+	deliverPost(ctx, b, edit(old, "19.10\nРабота", day(10, 27)), true)
 	if calls := tg.take(); len(calls) != 0 {
 		t.Fatalf("the old edit triggered Telegram calls: %+v", calls)
 	}
@@ -450,10 +471,10 @@ func TestKnownPostEditWithHeading(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
 	week := channelPost("19.10\nРабота - 8ч", day(10, 19))
-	b.onChannelPost(ctx, week, false)
+	deliverPost(ctx, b, week, false)
 	tg.take()
 
-	b.onChannelPost(ctx, edit(week, "Неделя 43\n\n19.10\nРабота - 8ч", day(10, 20)), true)
+	deliverPost(ctx, b, edit(week, "Неделя 43\n\n19.10\nРабота - 8ч", day(10, 20)), true)
 	if latestText(t, b) != "Неделя 43\n\n19.10\nРабота - 8ч" {
 		t.Fatal("edit with a heading was ignored")
 	}
@@ -465,7 +486,7 @@ func TestKnownPostEditWithHeading(t *testing.T) {
 // Новый пост принимается без ошибок, но с пустой датой - об этом сразу уведомление
 func TestNewPostWithEmptyDateNotice(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
-	b.onChannelPost(context.Background(), channelPost("19.10\nРабота - 8ч\n\n20.10", day(10, 19)), false)
+	deliverPost(context.Background(), b, channelPost("19.10\nРабота - 8ч\n\n20.10", day(10, 19)), false)
 	if texts := tg.sent(tg.take()); len(texts) != 1 || !strings.Contains(texts[0], "20.10: дата есть") {
 		t.Fatalf("expected an empty date notice, got %q", texts)
 	}
@@ -476,27 +497,27 @@ func TestNextWeekPostAndLateFix(t *testing.T) {
 	ctx := context.Background()
 
 	old := channelPost("19.10\nРабота - 8ч", day(10, 19))
-	b.onChannelPost(ctx, old, false)
+	deliverPost(ctx, b, old, false)
 	saveClosedWeek(t, b, old)
 	b.clock = func() time.Time { return day(10, 28) }
 	// Правка прошлой недели с новой датой не переводит старый пост в текущую неделю
-	b.onChannelPost(ctx, edit(old, "19.10\nРабота - 8ч\n\n26.10\nСозвон - 1ч", day(10, 26)), true)
+	deliverPost(ctx, b, edit(old, "19.10\nРабота - 8ч\n\n26.10\nСозвон - 1ч", day(10, 26)), true)
 
 	// Новый пост определяется по дате, ошибку во времени бот показывает в личке
 	tg.take()
 	next := channelPost("26.10\nРабота - 8 часов", day(10, 26))
-	b.onChannelPost(ctx, next, false)
+	deliverPost(ctx, b, next, false)
 	if latestText(t, b) != next.Text {
 		t.Fatal("new post was ignored because of a format error")
 	}
 	calls := tg.take()
 	if text := lastParam(calls, "sendMessage", "text"); !strings.Contains(text, "ожидается формат времени") ||
-		!strings.Contains(text, "26.10") || strings.Contains(lastParam(calls, "sendMessage", "reply_markup"), `"callback_data":"`+submitPrefix) {
+		!strings.Contains(text, "26.10") || strings.Contains(lastParam(calls, "sendMessage", "reply_markup"), `"callback_data":"`+"s:") {
 		t.Fatalf("new post does not show the format error: %+v", calls)
 	}
-	activeID := liveID(b)
+	activeID := liveID(t, b)
 	fixed := edit(next, "26.10\nРабота - 8ч", day(10, 27))
-	b.onChannelPost(ctx, fixed, true)
+	deliverPost(ctx, b, fixed, true)
 	if latestText(t, b) != fixed.Text {
 		t.Fatalf("fixed new post not accepted, latest = %q", latestText(t, b))
 	}
@@ -505,7 +526,7 @@ func TestNextWeekPostAndLateFix(t *testing.T) {
 	}
 
 	// Правка старого поста не меняет ни текущую неделю, ни сохранённый текст
-	b.onChannelPost(ctx, edit(old, "19.10\nРабота - 7ч", day(10, 28)), true)
+	deliverPost(ctx, b, edit(old, "19.10\nРабота - 7ч", day(10, 28)), true)
 	if latestText(t, b) != fixed.Text {
 		t.Fatal("edit of last week's post became the week post")
 	}
@@ -517,13 +538,12 @@ func TestNextWeekPostAndLateFix(t *testing.T) {
 }
 
 func TestDateStartsNewWeekPost(t *testing.T) {
-	b, tg, _, _ := newTelegramBot(t)
+	b, tg, _, _ := newTelegramBot(t, withLinkedChannel)
 	ctx := context.Background()
 	b.clock = func() time.Time { return day(11, 13) }
 	old := channelPost("09.11\nРевью кода - 8ч", day(11, 9))
-	old.Chat.ID = -1001234567890
-	b.cfg.ChannelID = old.Chat.ID
-	b.onChannelPost(ctx, old, false)
+	old.Chat.ID = b.cfg.ChannelID
+	deliverPost(ctx, b, old, false)
 	b.onMessage(ctx, dm("/status"))
 
 	tg.take()
@@ -533,30 +553,30 @@ func TestDateStartsNewWeekPost(t *testing.T) {
 	for _, text := range []string{"Заметка о встрече\n16.11", "13.11\nРевью кода - 8ч\n16.11", "23.11"} {
 		note := channelPost(text, day(11, 18))
 		note.Chat.ID = old.Chat.ID
-		b.onChannelPost(ctx, note, false)
+		deliverPost(ctx, b, note, false)
 		if latestText(t, b) != old.Text || len(tg.take()) != 0 {
 			t.Fatalf("the note %q replaced the week post", text)
 		}
 	}
 
 	b.onMessage(ctx, dm("/status"))
-	live := liveID(b)
+	live := liveID(t, b)
 	tg.take()
 	next := channelPost("16.11", day(11, 18))
 	next.Chat.ID = old.Chat.ID
-	b.onChannelPost(ctx, next, false)
+	deliverPost(ctx, b, next, false)
 	calls := tg.take()
 	if latestText(t, b) != next.Text || !inPlace(calls, live, emptyWeekPostText) {
 		t.Fatalf("the date did not start the current week post: %+v", calls)
 	}
-	if savedID := b.active.PostID; savedID == 0 {
+	if savedID := activeView(t, b).PostID; savedID == 0 {
 		t.Fatal("the new post is not tracked")
 	}
 
 	// Второй пост той же недели не перехватывает уже начатый
 	duplicate := channelPost("18.11\nРабота - 8ч", day(11, 18))
 	duplicate.Chat.ID = old.Chat.ID
-	b.onChannelPost(ctx, duplicate, false)
+	deliverPost(ctx, b, duplicate, false)
 	if latestText(t, b) != next.Text || len(tg.take()) != 0 {
 		t.Fatal("another post replaced the current week")
 	}
@@ -564,12 +584,12 @@ func TestDateStartsNewWeekPost(t *testing.T) {
 	b.onMessage(ctx, dm("/submit"))
 	calls = tg.take()
 	if text := lastParam(calls, "sendMessage", "text"); text != emptyWeekPostText ||
-		strings.Contains(lastParam(calls, "sendMessage", "reply_markup"), `"callback_data":"`+submitPrefix) {
+		strings.Contains(lastParam(calls, "sendMessage", "reply_markup"), `"callback_data":"`+"s:") {
 		t.Fatalf("a post with just a date can be submitted: %+v", calls)
 	}
 
 	location := b.cfg.Location
-	notifier := notify.New(b.store, b.cal, b, location, b.userID, b.cfg.DefaultIssue)
+	notifier := notify.New(b.store, weekdays{}, b.Weeks, location, b.userID, b.cfg.DefaultIssue)
 	beforeReminder := time.Date(2026, 11, 18, 18, 59, 0, 0, location)
 	if err := notifier.Tick(ctx, beforeReminder); err != nil {
 		t.Fatal(err)
@@ -587,7 +607,7 @@ func TestDateStartsNewWeekPost(t *testing.T) {
 		!strings.Contains(text, "отсутствуют записи за сегодня (ср 18.11)") {
 		t.Fatalf("expected one daily reminder for the empty post: %+v", calls)
 	}
-	if markup := lastParam(calls, "sendMessage", "reply_markup"); !strings.Contains(markup, postURL(next.Chat.ID, int64(next.ID))) {
+	if markup := lastParam(calls, "sendMessage", "reply_markup"); !strings.Contains(markup, fmt.Sprintf("https://t.me/c/1234567890/%d", next.ID)) {
 		t.Fatalf("the reminder does not link to the post: %s", markup)
 	}
 }
@@ -597,11 +617,11 @@ func TestDailyReminderRemovedWhenDateIsFilled(t *testing.T) {
 	ctx := context.Background()
 	b.clock = func() time.Time { return day(11, 18) }
 	week := channelPost("16.11\nРабота - 8ч", day(11, 16))
-	b.onChannelPost(ctx, week, false)
+	deliverPost(ctx, b, week, false)
 	tg.take()
 
-	target := b.today()
-	notifier := notify.New(st, b.cal, b, b.cfg.Location, b.userID, b.cfg.DefaultIssue)
+	target := day(b.now().Month(), b.now().Day())
+	notifier := notify.New(st, weekdays{}, b.Weeks, b.cfg.Location, b.userID, b.cfg.DefaultIssue)
 	if err := notifier.Tick(ctx, target.Add(20*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -614,22 +634,22 @@ func TestDailyReminderRemovedWhenDateIsFilled(t *testing.T) {
 	}
 	reminderID := strconv.Itoa(reminders[0].MessageID)
 	b.onMessage(ctx, dm("/status"))
-	active := liveID(b)
+	active := liveID(t, b)
 	tg.take()
 
-	b, err = New(b.cfg, st, b.cal, runner, b.userID)
+	b, err = New(b.cfg, st, weekdays{}, runner, b.userID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.clock = func() time.Time { return day(11, 19) }
 	tg.take()
 	otherDay := week.Text + "\n17.11\nРабота - 8ч"
-	b.onChannelPost(ctx, edit(week, otherDay, day(11, 19)), true)
+	deliverPost(ctx, b, edit(week, otherDay, day(11, 19)), true)
 	if calls := tg.take(); countMethod(calls, "deleteMessage") != 0 || !inPlace(calls, active, "Итого: 16ч") {
 		t.Fatalf("editing another day changed the reminder: %+v", calls)
 	}
 	corrected := otherDay + "\n18.11\nРабота - 8ч"
-	b.onChannelPost(ctx, edit(week, corrected, day(11, 19).Add(time.Minute)), true)
+	deliverPost(ctx, b, edit(week, corrected, day(11, 19).Add(time.Minute)), true)
 	if calls := tg.take(); lastParam(calls, "deleteMessage", "message_id") != reminderID ||
 		countMethod(calls, "deleteMessage") != 1 || lastParam(calls, "editMessageText", "message_id") != active ||
 		!strings.Contains(lastParam(calls, "editMessageText", "text"), "Итого: 24ч") {
@@ -648,9 +668,9 @@ func TestDailyReminderCleanupRetriesOnNextWeek(t *testing.T) {
 	ctx := context.Background()
 	b.clock = func() time.Time { return day(11, 20) }
 	week := channelPost("16.11\nРабота - 8ч", day(11, 16))
-	b.onChannelPost(ctx, week, false)
-	target := b.today()
-	if err := b.DailyReminder(ctx, target); err != nil {
+	deliverPost(ctx, b, week, false)
+	target := day(b.now().Month(), b.now().Day())
+	if err := b.Weeks.DailyReminder(ctx, target); err != nil {
 		t.Fatal(err)
 	}
 	reminders, err := st.DailyReminderMessages(ctx, b.userID, target, target)
@@ -663,7 +683,7 @@ func TestDailyReminderCleanupRetriesOnNextWeek(t *testing.T) {
 	tg.mu.Lock()
 	tg.deletesFail, tg.temporaryFailure = true, "editMessageText"
 	tg.mu.Unlock()
-	b.onChannelPost(ctx, edit(week, week.Text+"\n20.11\nРабота - 8ч", target), true)
+	deliverPost(ctx, b, edit(week, week.Text+"\n20.11\nРабота - 8ч", target), true)
 	if calls := tg.take(); lastParam(calls, "deleteMessage", "message_id") != reminderID {
 		t.Fatalf("no attempt to remove reminder: %+v", calls)
 	}
@@ -673,7 +693,7 @@ func TestDailyReminderCleanupRetriesOnNextWeek(t *testing.T) {
 	tg.temporaryFailure = ""
 	tg.mu.Unlock()
 	b.clock = func() time.Time { return day(11, 23) }
-	notifier := notify.New(st, b.cal, b, b.cfg.Location, b.userID, b.cfg.DefaultIssue)
+	notifier := notify.New(st, weekdays{}, b.Weeks, b.cfg.Location, b.userID, b.cfg.DefaultIssue)
 	if err := notifier.Tick(ctx, b.now()); err != nil {
 		t.Fatal(err)
 	}
@@ -687,16 +707,15 @@ func TestDailyReminderCleanupRetriesOnNextWeek(t *testing.T) {
 }
 
 func TestMissingCurrentWeekPost(t *testing.T) {
-	b, tg, runner, st := newTelegramBot(t)
+	b, tg, runner, st := newTelegramBot(t, withLinkedChannel)
 	ctx := context.Background()
 	old := channelPost("23.10\nРабота - 8ч", day(10, 23))
-	old.Chat.ID = -1001234567890
-	b.cfg.ChannelID = old.Chat.ID
-	b.onChannelPost(ctx, old, false)
+	old.Chat.ID = b.cfg.ChannelID
+	deliverPost(ctx, b, old, false)
 	saveClosedWeek(t, b, old)
 	tg.take()
 	// Ссылка на последний принятый пост доступна и после перезапуска
-	restarted, err := New(b.cfg, st, b.cal, runner, b.userID)
+	restarted, err := New(b.cfg, st, weekdays{}, runner, b.userID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,7 +725,7 @@ func TestMissingCurrentWeekPost(t *testing.T) {
 	tg.mu.Lock()
 	tg.deletesFail = true
 	tg.mu.Unlock()
-	if err := b.DailyReminder(ctx, b.today()); err != nil {
+	if err := b.Weeks.DailyReminder(ctx, day(b.now().Month(), b.now().Day())); err != nil {
 		t.Fatal(err)
 	}
 	calls := tg.take()
@@ -717,12 +736,12 @@ func TestMissingCurrentWeekPost(t *testing.T) {
 		!strings.Contains(markup, fmt.Sprintf("https://t.me/c/1234567890/%d", old.ID)) || countMethod(calls, "getChat") != 0 {
 		t.Fatalf("reminder does not link to the last known post: %+v", calls)
 	}
-	waitingID := liveID(b)
+	waitingID := liveID(t, b)
 	next := channelPost("26.10\nРабота - 8ч", day(10, 26))
 	next.Chat.ID = old.Chat.ID
-	b.onChannelPost(ctx, next, false)
+	deliverPost(ctx, b, next, false)
 	calls = tg.take()
-	if !inPlace(calls, waitingID, "Неделя 26.10") || liveID(b) != waitingID {
+	if !inPlace(calls, waitingID, "Неделя 26.10") || liveID(t, b) != waitingID {
 		t.Fatalf("waiting message was not converted to the new preview: %+v", calls)
 	}
 	if markup := lastParam(calls, "editMessageText", "reply_markup"); strings.Contains(markup, "В канал") ||
@@ -741,14 +760,15 @@ func TestRolloverPreservesClosedWeekAsArchive(t *testing.T) {
 		{name: "new post before reminder", publishNewPost: true, wantCurrentText: "Неделя 26.10"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, tg, _, st := newTelegramBot(t)
+			b, tg, _, st := newTelegramBot(t, withLinkedChannel)
 			ctx := context.Background()
 			old := channelPost("23.10\nРабота - 8ч", day(10, 23))
-			b.onChannelPost(ctx, old, false)
-			if err := b.WeeklyPreview(ctx); err != nil {
+			old.Chat.ID = b.cfg.ChannelID
+			deliverPost(ctx, b, old, false)
+			if err := b.Weeks.WeeklyPreview(ctx); err != nil {
 				t.Fatal(err)
 			}
-			active := b.active
+			active := activeView(t, b)
 			if active.PostID == 0 || active.MessageID == 0 {
 				t.Fatalf("missing Friday preview: %+v", active)
 			}
@@ -762,15 +782,18 @@ func TestRolloverPreservesClosedWeekAsArchive(t *testing.T) {
 			monday := day(10, 26)
 			b.clock = func() time.Time { return monday }
 			if tc.publishNewPost {
-				b.onChannelPost(ctx, channelPost("26.10\nРабота - 8ч", monday), false)
-			} else if err := b.DailyReminder(ctx, monday); err != nil {
+				next := channelPost("26.10\nРабота - 8ч", monday)
+				next.Chat.ID = b.cfg.ChannelID
+				deliverPost(ctx, b, next, false)
+			} else if err := b.Weeks.DailyReminder(ctx, monday); err != nil {
 				t.Fatal(err)
 			}
 			calls := tg.take()
+			current := activeView(t, b)
 			currentText := lastParam(calls, "sendMessage", "text") + lastParam(calls, "sendRichMessage", "text")
-			if !strings.Contains(currentText, tc.wantCurrentText) || b.active.MessageID == active.MessageID ||
-				b.active.WeekStart.Format(time.DateOnly) != monday.Format(time.DateOnly) {
-				t.Fatalf("new week did not get its own message: active=%+v calls=%+v", b.active, calls)
+			if !strings.Contains(currentText, tc.wantCurrentText) || current.MessageID == active.MessageID ||
+				current.WeekStart.Format(time.DateOnly) != monday.Format(time.DateOnly) {
+				t.Fatalf("new week did not get its own message: active=%+v calls=%+v", current, calls)
 			}
 			if countMethod(calls, "deleteMessage") != 0 ||
 				lastParam(calls, "editMessageText", "message_id") != strconv.Itoa(active.MessageID) ||
@@ -778,7 +801,7 @@ func TestRolloverPreservesClosedWeekAsArchive(t *testing.T) {
 				t.Fatalf("Friday preview was not converted to the archived result: %+v", calls)
 			}
 			markup := lastParam(calls, "editMessageText", "reply_markup")
-			if !strings.Contains(markup, postURL(old.Chat.ID, int64(old.ID))) ||
+			if !strings.Contains(markup, fmt.Sprintf("https://t.me/c/1234567890/%d", old.ID)) ||
 				!strings.Contains(markup, "Скрыть") || strings.Contains(markup, "Обновить") {
 				t.Fatalf("archive controls are incorrect: %s", markup)
 			}
@@ -791,8 +814,7 @@ func TestRolloverPreservesClosedWeekAsArchive(t *testing.T) {
 }
 
 func TestMissingWeekPostLinksToConfiguredChannel(t *testing.T) {
-	b, tg, _, _ := newTelegramBot(t)
-	b.cfg.ChannelID = -1001234567890
+	b, tg, _, _ := newTelegramBot(t, withLinkedChannel)
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name string
@@ -831,9 +853,9 @@ func TestStaleEditDoesNotRollBack(t *testing.T) {
 	ctx := context.Background()
 
 	post := channelPost("19.10\nРабота - 8ч", day(10, 19))
-	b.onChannelPost(ctx, post, false)
-	b.onChannelPost(ctx, edit(post, "19.10\nРабота - 7ч", day(10, 21)), true)
-	b.onChannelPost(ctx, edit(post, "19.10\nРабота - 6ч", day(10, 20)), true)
+	deliverPost(ctx, b, post, false)
+	deliverPost(ctx, b, edit(post, "19.10\nРабота - 7ч", day(10, 21)), true)
+	deliverPost(ctx, b, edit(post, "19.10\nРабота - 6ч", day(10, 20)), true)
 	if got := latestText(t, b); got != "19.10\nРабота - 7ч" {
 		t.Fatalf("stale edit rolled the post back to %q", got)
 	}
@@ -844,7 +866,7 @@ func TestPassphraseStartingWithSlash(t *testing.T) {
 	ctx := context.Background()
 
 	post := channelPost("19.10\nРабота - 8ч\n\n20.10\nРабота - 8ч", day(10, 19))
-	b.onChannelPost(ctx, post, false)
+	deliverPost(ctx, b, post, false)
 	saved, err := st.LatestWeekPost(ctx, b.userID)
 	if err != nil {
 		t.Fatal(err)
@@ -867,7 +889,7 @@ func TestPassphraseStartingWithSlash(t *testing.T) {
 	if !deleted[fmt.Sprint(msg.ID)] || !deleted["7"] {
 		t.Fatalf("passphrase or prompt not deleted: %v", deleted)
 	}
-	if !strings.Contains(lastParam(calls, "sendMessage", "reply_markup"), viewNew) {
+	if !strings.Contains(lastParam(calls, "sendMessage", "reply_markup"), "v:new") {
 		t.Error("outcome has no status button")
 	}
 	for _, text := range tg.sent(calls) {
@@ -928,7 +950,7 @@ func TestPendingExpiresByTimer(t *testing.T) {
 func TestSecondSubmitReplacesPrompt(t *testing.T) {
 	b, tg, runner, st := newTelegramBot(t)
 	ctx := context.Background()
-	b.onChannelPost(ctx, channelPost("19.10\nРабота - 8ч", day(10, 19)), false)
+	deliverPost(ctx, b, channelPost("19.10\nРабота - 8ч", day(10, 19)), false)
 	b.onMessage(ctx, dm("/submit"))
 	saved, err := st.LatestWeekPost(ctx, b.userID)
 	if err != nil {
@@ -938,8 +960,8 @@ func TestSecondSubmitReplacesPrompt(t *testing.T) {
 	tg.take()
 
 	b.onCallback(ctx, &models.CallbackQuery{
-		ID: "cb", From: models.User{ID: b.cfg.OwnerID}, Data: fmt.Sprintf("%s%d:%s:0", submitPrefix, saved.ID, hashText(saved.Text)),
-		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: b.active.MessageID}},
+		ID: "cb", From: models.User{ID: b.cfg.OwnerID}, Data: fmt.Sprintf("s:%d:%s:0", saved.ID, hashText(saved.Text)),
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: activeView(t, b).MessageID}},
 	})
 	calls := tg.take()
 	if lastParam(calls, "deleteMessage", "message_id") != "7" || b.pending == nil || b.pending.promptID == 7 {
@@ -961,13 +983,13 @@ func TestSecondSubmitReplacesPrompt(t *testing.T) {
 func TestSubmitPromptKeepsPreviewKeyboard(t *testing.T) {
 	b, tg, _, st := newTelegramBot(t)
 	ctx := context.Background()
-	b.onChannelPost(ctx, channelPost("19.10\nРабота - 8ч", day(10, 19)), false)
+	deliverPost(ctx, b, channelPost("19.10\nРабота - 8ч", day(10, 19)), false)
 	b.onMessage(ctx, dm("/submit"))
 	post, err := st.LatestWeekPost(ctx, b.userID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := fmt.Sprintf("%s%d:%s:0", submitPrefix, post.ID, hashText(post.Text))
+	data := fmt.Sprintf("s:%d:%s:0", post.ID, hashText(post.Text))
 	if calls := tg.take(); !strings.Contains(lastParam(calls, "sendRichMessage", "reply_markup"), data) {
 		t.Fatalf("submit preview did not offer the action: %+v", calls)
 	}
@@ -975,7 +997,7 @@ func TestSubmitPromptKeepsPreviewKeyboard(t *testing.T) {
 		t.Helper()
 		b.onCallback(ctx, &models.CallbackQuery{
 			ID: "cb", From: models.User{ID: b.cfg.OwnerID}, Data: data,
-			Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: b.active.MessageID}},
+			Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: activeView(t, b).MessageID}},
 		})
 		calls := tg.take()
 		if countMethod(calls, "editMessageReplyMarkup") != 0 {
@@ -1041,7 +1063,7 @@ func TestWidgetProbe(t *testing.T) {
 	if len(calls) != 2 || calls[0].method != "sendWidget" || calls[1].method != "deleteMessage" {
 		t.Fatalf("widget probe calls = %+v", calls)
 	}
-	if calls[0].params["chat_id"] != strconv.FormatInt(b.cfg.OwnerID, 10) || calls[0].params["html"] != widgetProbeHTML {
+	if calls[0].params["chat_id"] != strconv.FormatInt(b.cfg.OwnerID, 10) || !strings.Contains(calls[0].params["html"], `<div class="days">`) {
 		t.Fatalf("widget probe params = %+v", calls[0].params)
 	}
 	if b.pending != pending {
@@ -1059,11 +1081,10 @@ func TestWidgetProbe(t *testing.T) {
 }
 
 func TestMiniAppPreview(t *testing.T) {
-	b, tg, _, st := newTelegramBot(t)
-	b.cfg.MiniAppURL = &url.URL{Scheme: "https", Host: "example.com", Path: "/preview"}
+	b, tg, _, st := newTelegramBot(t, func(c *Config) { c.MiniAppURL = &url.URL{Scheme: "https", Host: "example.com", Path: "/preview"} })
 	ctx := context.Background()
 	week := channelPost("19.10\nРабота - 8ч\n20.10\nРабота - 7ч 30м", day(10, 19))
-	b.onChannelPost(ctx, week, false)
+	deliverPost(ctx, b, week, false)
 	tg.take()
 	b.onMessage(ctx, dm("/status"))
 	calls := tg.take()
@@ -1078,13 +1099,13 @@ func TestMiniAppPreview(t *testing.T) {
 	}
 	link := fmt.Sprintf("https://example.com/preview?post=%d", post.ID)
 	markup := lastParam(calls, "sendRichMessage", "reply_markup")
-	if !strings.Contains(markup, `"web_app":{"url":"`+link+`"}`) || !strings.Contains(markup, viewSubmit) || !strings.Contains(markup, viewStatus) {
+	if !strings.Contains(markup, `"web_app":{"url":"`+link+`"}`) || !strings.Contains(markup, "v:submit") || !strings.Contains(markup, "v:status") {
 		t.Fatalf("preview keyboard = %s", markup)
 	}
 
 	request := func(method, target, data string) *httptest.ResponseRecorder {
 		response := httptest.NewRecorder()
-		b.ServeMiniApp(response, httptest.NewRequest(method, target, strings.NewReader(data)))
+		b.MiniApp.ServeHTTP(response, httptest.NewRequest(method, target, strings.NewReader(data)))
 		return response
 	}
 	page := request(http.MethodGet, link, "")
@@ -1147,27 +1168,27 @@ func TestLivePreviewAdaptsToLongestDuration(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
 	week := channelPost("19.10\nРабота - 8ч\n20.10\nРабота - 7ч", day(10, 19))
-	b.onChannelPost(ctx, week, false)
+	deliverPost(ctx, b, week, false)
 	tg.take()
 	b.onMessage(ctx, dm("/status"))
 	short := lastParam(tg.take(), "sendRichMessage", "text")
-	active := liveID(b)
+	active := liveID(t, b)
 	if !strings.Contains(short, "Итого: 15ч") {
 		t.Fatalf("initial preview: %s", short)
 	}
 
-	b.onChannelPost(ctx, edit(week, week.Text+"\nABC-2\n20.10\nСозвон - 30м", day(10, 23)), true)
+	deliverPost(ctx, b, edit(week, week.Text+"\nABC-2\n20.10\nСозвон - 30м", day(10, 23)), true)
 	calls := tg.take()
-	if !inPlace(calls, active, "Итого: 15ч 30м") || liveID(b) != active {
+	if !inPlace(calls, active, "Итого: 15ч 30м") || liveID(t, b) != active {
 		t.Fatalf("longer duration did not update the active preview: %+v", calls)
 	}
 	if text := lastParam(calls, "editMessageText", "text"); !strings.Contains(text, "ABC-1 7ч, ABC-2 30м") {
 		t.Fatalf("edited tasks missing from preview: %s", text)
 	}
 
-	b.onChannelPost(ctx, edit(week, week.Text, day(10, 23).Add(time.Minute)), true)
+	deliverPost(ctx, b, edit(week, week.Text, day(10, 23).Add(time.Minute)), true)
 	calls = tg.take()
-	if !inPlace(calls, active, "Итого: 15ч") || liveID(b) != active || lastParam(calls, "editMessageText", "text") != short {
+	if !inPlace(calls, active, "Итого: 15ч") || liveID(t, b) != active || lastParam(calls, "editMessageText", "text") != short {
 		t.Fatalf("preview did not shrink once the longer value was removed: %+v", calls)
 	}
 }
@@ -1182,7 +1203,7 @@ func TestStrangersAreIgnored(t *testing.T) {
 	// Владелец пишет в группе, а не в личке
 	b.onMessage(ctx, &models.Message{ID: 2, From: &models.User{ID: 42}, Chat: models.Chat{ID: -555}, Text: "фраза"})
 	// Пост в чужом канале
-	b.onChannelPost(ctx, &models.Message{ID: 3, Chat: models.Chat{ID: -999}, Text: "19.10\nРабота - 8ч"}, false)
+	deliverPost(ctx, b, &models.Message{ID: 3, Chat: models.Chat{ID: -999}, Text: "19.10\nРабота - 8ч"}, false)
 
 	if calls := tg.take(); len(calls) != 0 {
 		t.Fatalf("bot reacted to strangers: %+v", calls)
@@ -1223,12 +1244,11 @@ func TestTelegramProxy(t *testing.T) {
 	}))
 	t.Cleanup(proxy.Close)
 
-	base, st := newTestBot(t, nil)
-	cfg := base.cfg
+	cfg, st, userID := testBotConfig(t)
 	// Сам Bot API недоступен: без прокси бот не стартует
 	cfg.ServerURL = "http://telegram.invalid"
 	cfg.ProxyURL = secret.String("http://bot:s3cret@" + strings.TrimPrefix(proxy.URL, "http://"))
-	b, err := New(cfg, st, base.cal, &fakeRunner{}, base.userID)
+	b, err := New(cfg, st, weekdays{}, &fakeRunner{}, userID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1240,7 +1260,7 @@ func TestTelegramProxy(t *testing.T) {
 	}
 
 	cfg.ProxyURL = "ss://bot:s3cret@host:1"
-	if _, err := New(cfg, st, base.cal, &fakeRunner{}, base.userID); err == nil || strings.Contains(err.Error(), "s3cret") {
+	if _, err := New(cfg, st, weekdays{}, &fakeRunner{}, userID); err == nil || strings.Contains(err.Error(), "s3cret") {
 		t.Fatalf("bad proxy: err = %v", err)
 	}
 }
@@ -1289,20 +1309,20 @@ func TestCommandMenu(t *testing.T) {
 func TestPreviewButtons(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
-	b.onChannelPost(ctx, channelPost("19.10\nРабота - 8ч", day(10, 19)), false)
+	deliverPost(ctx, b, channelPost("19.10\nРабота - 8ч", day(10, 19)), false)
 	tg.take()
 
 	status := dm("/status")
 	b.onMessage(ctx, status)
 	calls := tg.take()
-	if countMethod(calls, "sendRichMessage") != 1 || !strings.Contains(lastParam(calls, "sendRichMessage", "reply_markup"), viewSubmit) {
+	if countMethod(calls, "sendRichMessage") != 1 || !strings.Contains(lastParam(calls, "sendRichMessage", "reply_markup"), "v:submit") {
 		t.Fatalf("/status has no way to submit: %+v", calls)
 	}
 	if calls[0].method != "sendRichMessage" || lastParam(calls, "deleteMessage", "message_id") != fmt.Sprint(status.ID) {
 		t.Fatalf("/status was not deleted after the preview was sent: %+v", calls)
 	}
 
-	statusID := b.active.MessageID
+	statusID := activeView(t, b).MessageID
 	press := func(data string, messageID int) []apiCall {
 		b.onCallback(ctx, &models.CallbackQuery{
 			ID: "cb", From: models.User{ID: b.cfg.OwnerID}, Data: data,
@@ -1311,30 +1331,30 @@ func TestPreviewButtons(t *testing.T) {
 		return tg.take()
 	}
 
-	calls = press(viewSubmit, statusID)
+	calls = press("v:submit", statusID)
 	if countMethod(calls, "sendMessage") != 0 || countMethod(calls, "sendRichMessage") != 0 || lastParam(calls, "editMessageText", "message_id") != fmt.Sprint(statusID) ||
-		!strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), submitPrefix) {
+		!strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), "s:") {
 		t.Fatalf("submit view did not replace the message: %+v", calls)
 	}
 
-	if err := b.WeeklyPreview(ctx); err != nil {
+	if err := b.Weeks.WeeklyPreview(ctx); err != nil {
 		t.Fatal(err)
 	}
 	calls = tg.take()
-	fridayID := b.active.MessageID
+	fridayID := activeView(t, b).MessageID
 	if lastParam(calls, "deleteMessage", "message_id") != fmt.Sprint(statusID) || fridayID == statusID {
 		t.Fatalf("weekly preview did not replace the previous status: %+v", calls)
 	}
-	if calls := press(viewStatus, statusID); len(calls) != 1 ||
-		lastParam(calls, "answerCallbackQuery", "text") != "Предпросмотр устарел" || b.active.MessageID != fridayID {
+	if calls := press("v:status", statusID); len(calls) != 1 ||
+		lastParam(calls, "answerCallbackQuery", "text") != "Предпросмотр устарел" || activeView(t, b).MessageID != fridayID {
 		t.Fatalf("stale refresh touched the weekly preview: %+v", calls)
 	}
-	if calls := press(viewSubmit, fridayID); !inPlace(calls, fmt.Sprint(fridayID), "Конец рабочей недели") ||
-		!strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), submitPrefix) {
+	if calls := press("v:submit", fridayID); !inPlace(calls, fmt.Sprint(fridayID), "Конец рабочей недели") ||
+		!strings.Contains(lastParam(calls, "editMessageText", "reply_markup"), "s:") {
 		t.Fatalf("weekly preview lost its header or buttons on refresh: %+v", calls)
 	}
 
-	calls = press(viewNew, fridayID)
+	calls = press("v:new", fridayID)
 	if countMethod(calls, "editMessageText") != 0 || countMethod(calls, "sendRichMessage") != 1 {
 		t.Fatalf("status button did not send a new preview: %+v", calls)
 	}
@@ -1369,7 +1389,7 @@ func TestWorklogFoundInJiraIsRemembered(t *testing.T) {
 	ctx := context.Background()
 	runner.inJira = map[string]time.Duration{"2026-10-19": 6 * time.Hour}
 
-	b.onChannelPost(ctx, channelPost("19.10\nРабота - 8ч\n\n20.10\nРабота - 8ч", day(10, 19)), false)
+	deliverPost(ctx, b, channelPost("19.10\nРабота - 8ч\n\n20.10\nРабота - 8ч", day(10, 19)), false)
 	saved, err := st.LatestWeekPost(ctx, b.userID)
 	if err != nil {
 		t.Fatal(err)
@@ -1395,7 +1415,7 @@ func TestWorklogFoundInJiraIsRemembered(t *testing.T) {
 	}
 
 	// Правка поста по такому дню - то же предупреждение, что и для записей бота
-	b.onChannelPost(ctx, edit(&models.Message{ID: int(saved.MessageID), Chat: models.Chat{ID: saved.ChatID}},
+	deliverPost(ctx, b, edit(&models.Message{ID: int(saved.MessageID), Chat: models.Chat{ID: saved.ChatID}},
 		"19.10\nРабота - 7ч\n\n20.10\nРабота - 8ч", day(10, 21)), true)
 	if warn := strings.Join(tg.sent(tg.take()), "\n"); !strings.Contains(warn, "в Jira вручную 6ч, в посте теперь 7ч") {
 		t.Fatalf("no warning for the manual day:\n%s", warn)
@@ -1406,7 +1426,7 @@ func TestWorklogFoundInJiraIsRemembered(t *testing.T) {
 func TestSubmitOnlyMissingWorklogOfPartialDay(t *testing.T) {
 	b, tg, runner, st := newTelegramBot(t)
 	ctx := context.Background()
-	b.onChannelPost(ctx, channelPost("20.10\nРабота - 6ч\n\nXYZ-101\n20.10\nСозвон - 2ч", day(10, 20)), false)
+	deliverPost(ctx, b, channelPost("20.10\nРабота - 6ч\n\nXYZ-101\n20.10\nСозвон - 2ч", day(10, 20)), false)
 	saved, err := st.LatestWeekPost(ctx, b.userID)
 	if err != nil {
 		t.Fatal(err)
@@ -1419,7 +1439,7 @@ func TestSubmitOnlyMissingWorklogOfPartialDay(t *testing.T) {
 	}
 	b.onMessage(ctx, dm("/submit"))
 	tg.take()
-	live := liveID(b)
+	live := liveID(t, b)
 
 	b.pending = &pendingSubmit{postID: saved.ID, hash: hashText(saved.Text), promptID: 7, expires: fixedClock().Add(time.Minute)}
 	b.onMessage(ctx, replyDM("Str0ng-Passphrase-XYZ", 7))
@@ -1449,12 +1469,12 @@ func TestBotButtonUnderWeekPost(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
 
-	b.onChannelPost(ctx, bareChannelPost("Купить молоко", day(10, 19)), false)
+	deliverPost(ctx, b, bareChannelPost("Купить молоко", day(10, 19)), false)
 	if calls := tg.take(); len(calls) != 0 {
 		t.Fatalf("note got a button: %+v", calls)
 	}
 	week := bareChannelPost("19.10\nРабота - 8ч", day(10, 19))
-	b.onChannelPost(ctx, week, false)
+	deliverPost(ctx, b, week, false)
 	calls := tg.take()
 	if countMethod(calls, "editMessageReplyMarkup") != 1 || lastParam(calls, "editMessageReplyMarkup", "message_id") != fmt.Sprint(week.ID) ||
 		!strings.Contains(lastParam(calls, "editMessageReplyMarkup", "reply_markup"), testBotURL) {
@@ -1463,7 +1483,7 @@ func TestBotButtonUnderWeekPost(t *testing.T) {
 	// Правка уже с кнопкой - повторно не вешаем
 	withButton := edit(week, "19.10\nРабота - 7ч", day(10, 20))
 	withButton.ReplyMarkup = channelPost("", day(10, 20)).ReplyMarkup
-	b.onChannelPost(ctx, withButton, true)
+	deliverPost(ctx, b, withButton, true)
 	if calls := tg.take(); countMethod(calls, "editMessageReplyMarkup") != 0 {
 		t.Fatalf("button attached again: %+v", calls)
 	}
@@ -1471,9 +1491,9 @@ func TestBotButtonUnderWeekPost(t *testing.T) {
 	tg.mu.Lock()
 	tg.markupFails = true
 	tg.mu.Unlock()
-	b.onChannelPost(ctx, edit(week, "19.10\nРабота - 6ч", day(10, 21)), true)
+	deliverPost(ctx, b, edit(week, "19.10\nРабота - 6ч", day(10, 21)), true)
 	tg.take()
-	b.onChannelPost(ctx, edit(week, "19.10\nРабота - 5ч", day(10, 22)), true)
+	deliverPost(ctx, b, edit(week, "19.10\nРабота - 5ч", day(10, 22)), true)
 	if calls := tg.take(); countMethod(calls, "editMessageReplyMarkup") != 0 {
 		t.Fatalf("bot keeps trying after a refusal: %+v", calls)
 	}
@@ -1485,19 +1505,19 @@ func TestBotButtonMovesToNewWeek(t *testing.T) {
 	old := bareChannelPost("23.10\nРабота - 8ч", day(10, 23))
 	other := models.InlineKeyboardButton{Text: "Справка", URL: "https://example.com/help"}
 	old.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{other}}}
-	legacy, _, err := st.SaveWeekPost(ctx, store.WeekPost{
+	_, _, err := st.SaveWeekPost(ctx, store.WeekPost{
 		UserID: b.userID, ChatID: old.Chat.ID, MessageID: int64(old.ID), Text: old.Text, PostedAt: day(10, 23), Workflow: "legacy",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.syncBotButton(ctx, legacy, old)
+	deliverPost(ctx, b, edit(old, old.Text, fixedClock()), true)
 	initial := lastParam(tg.take(), "editMessageReplyMarkup", "reply_markup")
 	if !strings.Contains(initial, testBotURL) || !strings.Contains(initial, other.URL) {
 		t.Fatalf("button was not added beside the existing keyboard: %s", initial)
 	}
 
-	restarted, err := New(b.cfg, st, b.cal, runner, b.userID)
+	restarted, err := New(b.cfg, st, weekdays{}, runner, b.userID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1506,7 +1526,7 @@ func TestBotButtonMovesToNewWeek(t *testing.T) {
 	tg.take()
 
 	next := bareChannelPost("26.10\nРабота - 8ч", day(10, 26))
-	b.onChannelPost(ctx, next, false)
+	deliverPost(ctx, b, next, false)
 	var edited []apiCall
 	for _, call := range tg.take() {
 		if call.method == "editMessageReplyMarkup" {
@@ -1519,23 +1539,22 @@ func TestBotButtonMovesToNewWeek(t *testing.T) {
 		!strings.Contains(edited[1].params["reply_markup"], other.URL) {
 		t.Fatalf("button did not move while preserving the old keyboard: %+v", edited)
 	}
-	b.onChannelPost(ctx, edit(old, "23.10\nРабота - 7ч", day(10, 26)), true)
+	deliverPost(ctx, b, edit(old, "23.10\nРабота - 7ч", day(10, 26)), true)
 	if calls := tg.take(); countMethod(calls, "editMessageReplyMarkup") != 0 {
 		t.Fatalf("editing the old post moved the button back: %+v", calls)
 	}
 }
 
 func TestWeekArchiveButtonLifecycle(t *testing.T) {
-	b, tg, runner, st := newTelegramBot(t)
+	b, tg, runner, st := newTelegramBot(t, withLinkedChannel)
 	ctx := context.Background()
-	b.cfg.ChannelID = -1001234567890
 	runner.inJira = map[string]time.Duration{"2026-10-19": 8 * time.Hour}
 	text := "19.10\nРевью кода - 8ч\n20.10\nРабота - 8ч\n21.10\nРабота - 8ч\n22.10\nРабота - 8ч\n23.10\nРабота - 8ч"
 	old := bareChannelPost(text, day(10, 19))
 	old.Chat.ID = b.cfg.ChannelID
 	other := models.InlineKeyboardButton{Text: "Справка", URL: "https://example.com/help"}
 	old.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{other}}}
-	b.onChannelPost(ctx, old, false)
+	deliverPost(ctx, b, old, false)
 	tg.take()
 	post, err := st.WeekPostByMessage(ctx, old.Chat.ID, int64(old.ID))
 	if err != nil {
@@ -1557,27 +1576,27 @@ func TestWeekArchiveButtonLifecycle(t *testing.T) {
 		t.Fatalf("recording worklogs prematurely archived the week: %+v", calls)
 	}
 
-	payload := archiveStartPrefix + strconv.FormatInt(post.ID, 10)
+	payload := "week_" + strconv.FormatInt(post.ID, 10)
 	archiveLink := testBotURL + "?start=" + payload
 	calls := submit(true)
 	markup := lastParam(calls, "editMessageReplyMarkup", "reply_markup")
 	if lastParam(calls, "editMessageReplyMarkup", "message_id") != fmt.Sprint(old.ID) ||
 		!strings.Contains(markup, archiveButtonText) || !strings.Contains(markup, archiveLink) ||
-		!strings.Contains(markup, other.URL) || strings.Contains(markup, botButtonText) {
+		!strings.Contains(markup, other.URL) || strings.Contains(markup, "🤖 В бота") {
 		t.Fatalf("approval did not replace only the bot button: %+v", calls)
 	}
 
 	// Архив открывается даже во время ожидания фразы и не меняет живой предпросмотр
-	active := liveID(b)
+	active := liveID(t, b)
 	pending := &pendingSubmit{expires: b.clock().Add(time.Minute)}
 	b.pending = pending
 	b.onMessage(ctx, dm("/start "+payload))
 	calls = tg.take()
 	if result := lastParam(calls, "sendRichMessage", "text"); !strings.Contains(result, "Всё записано и отправлено на проверку") || !strings.Contains(result, "вручную") ||
-		strings.Contains(result, "сегодня") || b.pending != pending || liveID(b) != active {
+		strings.Contains(result, "сегодня") || b.pending != pending || liveID(t, b) != active {
 		t.Fatalf("incorrect archived result or changed bot state: %+v", calls)
 	}
-	if markup := lastParam(calls, "sendRichMessage", "reply_markup"); !strings.Contains(markup, postURL(old.Chat.ID, int64(old.ID))) ||
+	if markup := lastParam(calls, "sendRichMessage", "reply_markup"); !strings.Contains(markup, fmt.Sprintf("https://t.me/c/1234567890/%d", old.ID)) ||
 		!strings.Contains(markup, "Скрыть") || strings.Contains(markup, "Обновить") {
 		t.Fatalf("archive has incorrect controls: %s", markup)
 	}
@@ -1587,9 +1606,9 @@ func TestWeekArchiveButtonLifecycle(t *testing.T) {
 	changed.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
 		{other}, {{Text: archiveButtonText, URL: archiveLink}},
 	}}
-	b.onChannelPost(ctx, changed, true)
+	deliverPost(ctx, b, changed, true)
 	calls = tg.take()
-	if markup := lastParam(calls, "editMessageReplyMarkup", "reply_markup"); !strings.Contains(markup, botButtonText) ||
+	if markup := lastParam(calls, "editMessageReplyMarkup", "reply_markup"); !strings.Contains(markup, "🤖 В бота") ||
 		!strings.Contains(markup, other.URL) || strings.Contains(markup, archiveLink) {
 		t.Fatalf("mismatch did not restore the working button: %+v", calls)
 	}
@@ -1600,9 +1619,9 @@ func TestWeekArchiveButtonLifecycle(t *testing.T) {
 
 	restored := edit(old, text, day(10, 23).Add(time.Hour))
 	restored.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
-		{other}, {{Text: botButtonText, URL: testBotURL}},
+		{other}, {{Text: "🤖 В бота", URL: testBotURL}},
 	}}
-	b.onChannelPost(ctx, restored, true)
+	deliverPost(ctx, b, restored, true)
 	if calls := tg.take(); !strings.Contains(lastParam(calls, "editMessageReplyMarkup", "reply_markup"), archiveLink) {
 		t.Fatalf("matching worklogs did not restore the archive: %+v", calls)
 	}
@@ -1610,13 +1629,13 @@ func TestWeekArchiveButtonLifecycle(t *testing.T) {
 	b.clock = func() time.Time { return day(10, 26) }
 	next := bareChannelPost("26.10", day(10, 26))
 	next.Chat.ID = old.Chat.ID
-	b.onChannelPost(ctx, next, false)
+	deliverPost(ctx, b, next, false)
 	calls = tg.take()
 	if countMethod(calls, "editMessageReplyMarkup") != 1 ||
 		lastParam(calls, "editMessageReplyMarkup", "message_id") != fmt.Sprint(next.ID) {
 		t.Fatalf("starting the new week changed the archived button: %+v", calls)
 	}
-	b.onChannelPost(ctx, edit(old, "19.10\nРабота", day(10, 26)), true)
+	deliverPost(ctx, b, edit(old, "19.10\nРабота", day(10, 26)), true)
 	if calls := tg.take(); len(calls) != 0 {
 		t.Fatalf("the archived post edit triggered Telegram calls: %+v", calls)
 	}
@@ -1641,12 +1660,12 @@ func TestWeekArchiveReplacesPreviousCard(t *testing.T) {
 		if err := st.SaveWeekArchive(ctx, post.ID, archiveText); err != nil {
 			t.Fatal(err)
 		}
-		return archiveStartPrefix + strconv.FormatInt(post.ID, 10)
+		return "week_" + strconv.FormatInt(post.ID, 10)
 	}
 	const savedText = "Итог первой недели"
 	first, other := saveArchive(42, savedText), saveArchive(43, "Итог второй недели")
 	b.onMessage(ctx, dm("/status"))
-	active := liveID(b)
+	active := liveID(t, b)
 	tg.take()
 
 	b.onMessage(ctx, dm("/start "+first))
@@ -1664,7 +1683,7 @@ func TestWeekArchiveReplacesPreviousCard(t *testing.T) {
 		t.Fatalf("opening another archive changed the formatting or touched the previous card: %+v", calls)
 	}
 
-	restarted, err := New(b.cfg, st, b.cal, runner, b.userID)
+	restarted, err := New(b.cfg, st, weekdays{}, runner, b.userID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1672,7 +1691,7 @@ func TestWeekArchiveReplacesPreviousCard(t *testing.T) {
 	tg.take()
 	b.onMessage(ctx, dm("/start "+first))
 	calls := tg.take()
-	if countMethod(calls, "sendMessage") != 1 || countMethod(calls, "deleteMessage") != 2 || liveID(b) != active ||
+	if countMethod(calls, "sendMessage") != 1 || countMethod(calls, "deleteMessage") != 2 || liveID(t, b) != active ||
 		!slices.ContainsFunc(calls, func(c apiCall) bool {
 			return c.method == "deleteMessage" && c.params["message_id"] == fmt.Sprint(old.MessageID)
 		}) {
@@ -1693,4 +1712,33 @@ func TestWeekArchiveReplacesPreviousCard(t *testing.T) {
 		lastParam(calls, "editMessageText", "reply_markup") != `{"inline_keyboard":[]}` {
 		t.Fatalf("the previous archive was not compacted after failed deletion: %+v", calls)
 	}
+}
+
+// deliverPost подаёт публикации и правки через общий обработчик обновлений
+func deliverPost(ctx context.Context, b *Bot, post *models.Message, edited bool) {
+	u := &models.Update{ChannelPost: post}
+	if edited {
+		u = &models.Update{EditedChannelPost: post}
+	}
+	b.handle(ctx, nil, u)
+}
+
+func activeView(t *testing.T, b *Bot) store.ActiveWeekView {
+	t.Helper()
+	view, err := b.store.ActiveWeekView(t.Context(), b.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+const (
+	noWeekPostText    = "Поста текущей недели в канале пока нет"
+	emptyWeekPostText = "Пост недели найден, записей пока нет"
+	archiveButtonText = "📋 Итог недели"
+)
+
+func hashText(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:5])
 }
