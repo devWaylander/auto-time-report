@@ -67,8 +67,8 @@ func (s *Store) checkMigrated(ctx context.Context) error {
 		return errors.New("no migrations applied, run `make migrate-up`")
 	}
 	// После загрузки нового образа на сервере могут остаться файлы прежних миграций.
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(n.message_id) FROM notifications n, week_card_cleanup c WHERE 0`).Scan(&n); err != nil {
-		return fmt.Errorf("check message schema (update checkout and run `make migrate-up`): %w", err)
+	if _, err := s.db.ExecContext(ctx, `SELECT n.message_id, s.deadline_time FROM notifications n, week_card_cleanup c, user_settings s LIMIT 0`); err != nil {
+		return fmt.Errorf("check reminder schema (update checkout and run `make migrate-up`): %w", err)
 	}
 	return nil
 }

@@ -101,6 +101,69 @@ func TestStaleEditDoesNotRollBack(t *testing.T) {
 	}
 }
 
+func TestTimesheetDeadlineReminder(t *testing.T) {
+	ctx := t.Context()
+	b, tg, runner, st := newTelegramBot(t)
+	monday, tuesday := day(6, 29), day(6, 30)
+	b.clock = func() time.Time { return tuesday.Add(14 * time.Hour) }
+	due := func() []apiCall {
+		t.Helper()
+		if err := b.Weeks.DeadlineReminder(ctx, tuesday); err != nil {
+			t.Fatal(err)
+		}
+		return tg.take()
+	}
+	record := func(d time.Time, issue string, hours int) {
+		t.Helper()
+		_, err := st.SaveSubmission(ctx, store.Submission{
+			UserID: b.userID, IssueKey: issue, WorkDate: d, Duration: time.Duration(hours) * time.Hour, Manual: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := channelPost("29.06\nРабота - 8ч\n30.06\nРабота - 8ч", monday)
+	deliverPost(ctx, b, post, false)
+	tg.take()
+	record(tuesday, "ABC-1", 7)
+	tick := func() error {
+		return notify.New(st, weekdays{}, b.Weeks, tz, b.userID, b.cfg.DefaultIssue).Tick(ctx, b.now())
+	}
+	tg.mu.Lock()
+	tg.sendsFail = true
+	tg.mu.Unlock()
+	if err := tick(); err == nil {
+		t.Fatal("failed deadline delivery was not reported")
+	}
+	tg.take()
+	tg.mu.Lock()
+	tg.sendsFail = false
+	tg.mu.Unlock()
+	if err := tick(); err != nil {
+		t.Fatal(err)
+	}
+	calls := tg.take()
+	text := lastParam(calls, "sendMessage", "text")
+	if !strings.Contains(text, "по 30.06 включительно") || !strings.Contains(text, "«✍️ Записать»") || !strings.Contains(text, "в пятницу") {
+		t.Fatalf("deadline message = %q", text)
+	}
+	b = restartTestBot(t, b)
+	tg.take()
+	if err := tick(); err != nil || countMethod(tg.take(), "sendMessage") != 0 {
+		t.Fatalf("deadline repeated after restart, err=%v", err)
+	}
+	record(tuesday, "ABC-2", 1)
+	if calls = due(); countMethod(calls, "sendMessage") != 1 {
+		t.Fatal("missed unrecorded Monday although Tuesday was recorded")
+	}
+	if _, err := st.AddVacation(ctx, b.userID, monday, monday); err != nil {
+		t.Fatal(err)
+	}
+	if calls = due(); len(calls) != 0 || len(runner.jobs) != 0 {
+		t.Fatalf("period already filled: calls=%v, Jira jobs=%v", calls, runner.jobs)
+	}
+}
+
 func TestMissingWeekPostLinksToConfiguredChannel(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t, withLinkedChannel)
 	ctx := context.Background()

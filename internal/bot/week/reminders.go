@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-telegram/bot/models"
+
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/parser"
 	"github.com/devWaylander/auto-time-report/internal/store"
@@ -48,6 +50,55 @@ func (b *Service) DailyReminder(ctx context.Context, date time.Time) error {
 		slog.Error("save daily reminder message", "error", err)
 	}
 	return nil
+}
+
+// DeadlineReminder напоминает записать часы незаконченной недели к расчётной дате
+func (b *Service) DeadlineReminder(ctx context.Context, cutoff time.Time) error {
+	b.postMu.Lock()
+	defer b.postMu.Unlock()
+	today := b.today()
+	if today.After(cutoff) {
+		return nil
+	}
+	if handled, err := b.checkUnclosedWeek(ctx, false); handled || err != nil {
+		return err
+	}
+	recorded, err := b.weekRecordedThrough(ctx, today)
+	if err != nil || recorded {
+		return err
+	}
+	post, err := b.currentWeekPost(ctx)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	text := fmt.Sprintf("🗓 До 18:00 запиши в Jira часы по %s включительно. Открой /submit и выбери «✍️ Записать». На проверку отправь неделю в пятницу.", cutoff.Format("02.01"))
+	markup := StatusKeyboard(postURL(post.ChatID, post.MessageID))
+	markup.InlineKeyboard = append(markup.InlineKeyboard, []models.InlineKeyboardButton{{Text: "✖️ Скрыть", CallbackData: hideData}})
+	_, err = b.chat.Send(ctx, text, markup)
+	return err
+}
+
+func (b *Service) weekRecordedThrough(ctx context.Context, today time.Time) (bool, error) {
+	monday := calendar.WeekStart(today)
+	subs, err := b.store.SubmissionsBetween(ctx, b.userID, monday, today)
+	if err != nil {
+		return false, err
+	}
+	hours := make(map[string]time.Duration)
+	for _, sub := range subs {
+		hours[sub.WorkDate.Format(time.DateOnly)] += sub.Duration
+	}
+	for d := monday; !d.After(today); d = d.AddDate(0, 0, 1) {
+		kind, _ := b.cal.Day(ctx, d)
+		if hours[d.Format(time.DateOnly)] >= kind.Norm() {
+			continue
+		}
+		onVacation, err := b.store.OnVacation(ctx, b.userID, d)
+		if err != nil || !onVacation {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // ReconcileMessages повторяет уборку после сбоя или перезапуска бота

@@ -14,8 +14,9 @@ import (
 var tz = time.FixedZone("UTC+7", 7*60*60)
 
 type fakeOutput struct {
-	daily  []time.Time
-	weekly int
+	daily     []time.Time
+	deadlines []time.Time
+	weekly    int
 	// Сколько следующих отправок упадёт
 	failures int
 }
@@ -35,6 +36,11 @@ func (f *fakeOutput) DailyReminder(_ context.Context, date time.Time) error {
 
 func (f *fakeOutput) WeeklyPreview(context.Context) error {
 	f.weekly++
+	return nil
+}
+
+func (f *fakeOutput) DeadlineReminder(_ context.Context, cutoff time.Time) error {
+	f.deadlines = append(f.deadlines, cutoff)
 	return nil
 }
 
@@ -249,4 +255,82 @@ func TestWeeklyPreviewMovesOffHoliday(t *testing.T) {
 	if out2.weekly != 0 {
 		t.Fatal("weekly preview on Thursday of a normal week")
 	}
+}
+
+func TestDeadlineSchedule(t *testing.T) {
+	for _, tc := range []struct {
+		today, cutoff string
+		holidays      fakeCalendar
+	}{
+		{"2026-10-15", "2026-10-15", nil},
+		{"2026-06-30", "2026-06-30", nil},
+		{"2026-03-30", "", nil},
+		{"2026-03-31", "2026-03-31", nil},
+		{"2023-02-28", "2023-02-28", nil},
+		{"2024-02-29", "2024-02-29", nil},
+		{"2026-07-14", "2026-07-15", fakeCalendar{"2026-07-15": calendar.Off}},
+		{"2026-07-15", "", fakeCalendar{"2026-07-15": calendar.Off}},
+		{"2026-05-15", "", nil}, // пятница
+		{"2026-11-13", "", nil}, // 15-е в воскресенье, в пятницу обычное закрытие
+	} {
+		t.Run(tc.today, func(t *testing.T) {
+			n, out, _, _ := setup(t, tc.holidays)
+			day, err := time.ParseInLocation(time.DateOnly, tc.today, tz)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tick := func(at time.Time) {
+				t.Helper()
+				if err := n.Tick(t.Context(), at.UTC()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tick(day.Add(14*time.Hour - time.Minute))
+			if len(out.deadlines) != 0 {
+				t.Fatal("deadline reminder before 14:00")
+			}
+			tick(day.Add(14 * time.Hour))
+			tick(day.Add(15 * time.Hour))
+			if tc.cutoff == "" {
+				if len(out.deadlines) != 0 {
+					t.Fatalf("unexpected reminder: %v", out.deadlines)
+				}
+			} else if len(out.deadlines) != 1 || out.deadlines[0].Format(time.DateOnly) != tc.cutoff {
+				t.Fatalf("deadlines = %v, want one for %s", out.deadlines, tc.cutoff)
+			}
+		})
+	}
+}
+
+func TestDeadlineRespectsSettings(t *testing.T) {
+	n, out, st, u := setup(t, nil)
+	ctx := t.Context()
+	settings, err := st.Settings(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	try := func(hour int, want int) {
+		t.Helper()
+		if err := st.UpdateSettings(ctx, settings); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Tick(ctx, at(15, hour, 0)); err != nil || len(out.deadlines) != want {
+			t.Fatalf("deadline reminders at %d: %v, err=%v", hour, out.deadlines, err)
+		}
+	}
+	settings.DeadlineEnabled = false
+	try(14, 0)
+	settings.DeadlineEnabled, settings.DeadlineTime = true, "15:00"
+	try(14, 0)
+	settings.PausedUntil = at(16, 0, 0)
+	try(15, 0)
+	settings.PausedUntil = time.Time{}
+	if _, err := st.AddVacation(ctx, u.ID, at(15, 0, 0), at(15, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	try(15, 0)
+	if err := st.CancelVacations(ctx, u.ID, at(15, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	try(15, 1)
 }

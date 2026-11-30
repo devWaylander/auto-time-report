@@ -35,6 +35,8 @@ func (b *Handler) HandleCommand(ctx context.Context, cmd, args string) bool {
 		b.sendSettings(ctx)
 	case "/daily":
 		b.cmdDaily(ctx, args)
+	case "/deadline":
+		b.cmdDeadline(ctx, args)
 	case "/weekly":
 		b.cmdWeekly(ctx, args)
 	case "/vacation":
@@ -53,13 +55,15 @@ func (b *Handler) today() time.Time {
 const settingsPrefix = "set:"
 
 const (
-	setDailyOn   = settingsPrefix + "daily:on"
-	setDailyOff  = settingsPrefix + "daily:off"
-	setWeeklyOn  = settingsPrefix + "weekly:on"
-	setWeeklyOff = settingsPrefix + "weekly:off"
-	setPause1    = settingsPrefix + "p1"
-	setPause7    = settingsPrefix + "p7"
-	setUnpause   = settingsPrefix + "p0"
+	setDailyOn     = settingsPrefix + "daily:on"
+	setDailyOff    = settingsPrefix + "daily:off"
+	setWeeklyOn    = settingsPrefix + "weekly:on"
+	setWeeklyOff   = settingsPrefix + "weekly:off"
+	setDeadlineOn  = settingsPrefix + "deadline:on"
+	setDeadlineOff = settingsPrefix + "deadline:off"
+	setPause1      = settingsPrefix + "p1"
+	setPause7      = settingsPrefix + "p7"
+	setUnpause     = settingsPrefix + "p0"
 )
 
 var hhmmRe = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
@@ -105,6 +109,7 @@ func renderSettings(st store.Settings, vacations []store.Vacation, now time.Time
 	fmt.Fprintf(&b, "🔔 Ежедневное: %s · %s\n", onOff(st.DailyEnabled), st.DailyTime)
 	fmt.Fprintf(&b, "📅 Недельный предпросмотр: %s · %s %s\n", onOff(st.WeeklyEnabled),
 		strings.ToLower(calendar.ShortWeekday(st.WeeklyWeekday)), st.WeeklyTime)
+	fmt.Fprintf(&b, "🗓 Заполнение таймшита к середине и концу месяца: %s · %s\n", onOff(st.DeadlineEnabled), st.DeadlineTime)
 	if now.Before(st.PausedUntil) {
 		fmt.Fprintf(&b, "🔕 Пауза до %s\n", st.PausedUntil.In(now.Location()).Format("02.01 15:04"))
 	} else {
@@ -117,7 +122,7 @@ func renderSettings(st store.Settings, vacations []store.Vacation, now time.Time
 		fmt.Fprintf(&b, "🏖 Отпуск %s-%s\n", v.Start.Format("02.01"), v.End.Format("02.01.2006"))
 	}
 	b.WriteString("\nВыходные и праздники по производственному календарю пропускаются сами\n" +
-		"Время: /daily 19:30, /weekly пт 16:00. Отпуск: /vacation 27.10-31.10, /vacation off")
+		"Время: /daily 19:30, /weekly пт 16:00, /deadline 14:00. Отпуск: /vacation 27.10-31.10, /vacation off")
 	return b.String()
 }
 
@@ -138,6 +143,7 @@ func settingsKeyboard(st store.Settings, now time.Time) models.ReplyMarkup {
 	return models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
 		{reminderButton("ежедневное", st.DailyEnabled, setDailyOn, setDailyOff)},
 		{reminderButton("недельное", st.WeeklyEnabled, setWeeklyOn, setWeeklyOff)},
+		{reminderButton("напоминание о таймшите", st.DeadlineEnabled, setDeadlineOn, setDeadlineOff)},
 		pause,
 	}}
 }
@@ -152,6 +158,8 @@ func (b *Handler) HandleCallback(ctx context.Context, cq *models.CallbackQuery, 
 		change = func(st *store.Settings) { st.DailyEnabled = cq.Data == setDailyOn }
 	case setWeeklyOn, setWeeklyOff:
 		change = func(st *store.Settings) { st.WeeklyEnabled = cq.Data == setWeeklyOn }
+	case setDeadlineOn, setDeadlineOff:
+		change = func(st *store.Settings) { st.DeadlineEnabled = cq.Data == setDeadlineOn }
 	case setPause1:
 		change = func(st *store.Settings) { st.PausedUntil = b.today().AddDate(0, 0, 1) }
 	case setPause7:
@@ -204,6 +212,21 @@ func (b *Handler) cmdDaily(ctx context.Context, args string) {
 		return
 	}
 	b.chat.Notify(ctx, "🔔 Ежедневное напоминание в "+args+" по рабочим дням, если за день нет записей")
+}
+
+func (b *Handler) cmdDeadline(ctx context.Context, args string) {
+	if !hhmmRe.MatchString(args) {
+		b.chat.Notify(ctx, "Формат: /deadline 14:00")
+		return
+	}
+	if err := b.updateSettings(ctx, func(st *store.Settings) {
+		st.DeadlineTime, st.DeadlineEnabled = args, true
+	}); err != nil {
+		slog.Error("update settings", "error", err)
+		b.chat.Notify(ctx, "⚠️ Настройки не сохранены")
+		return
+	}
+	b.chat.Notify(ctx, "🗓 Напоминание о заполнении таймшита к середине и концу месяца в "+args)
 }
 
 func (b *Handler) cmdWeekly(ctx context.Context, args string) {

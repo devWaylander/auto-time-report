@@ -1,5 +1,4 @@
-// Package notify решает, когда напоминать: вечером о пропущенном дне и в выбранный день недели превью
-// с кнопкой отправки. Проверки идут только по локальной базе, в Jira не ходим
+// Package notify планирует напоминания о рабочем дне, неделе и расчётном периоде по локальным данным
 package notify
 
 import (
@@ -20,6 +19,7 @@ type Output interface {
 	RemindUnclosedWeek(ctx context.Context) (bool, error)
 	// DailyReminder - за сегодня в посте нет записей
 	DailyReminder(ctx context.Context, date time.Time) error
+	DeadlineReminder(ctx context.Context, cutoff time.Time) error
 	// WeeklyPreview - превью недели с кнопками отправки
 	WeeklyPreview(ctx context.Context) error
 }
@@ -96,10 +96,19 @@ func (n *Notifier) Tick(ctx context.Context, now time.Time) error {
 		errs = append(errs, err)
 		weekly = err == nil && day.Equal(today)
 	}
-	if daily || weekly {
+	var cutoff time.Time
+	if st.DeadlineEnabled && reached(now, today, st.DeadlineTime) {
+		cutoff = n.deadlineToday(ctx, today)
+	}
+	if daily || weekly || !cutoff.IsZero() {
 		if blocked, err := n.out.RemindUnclosedWeek(ctx); blocked || err != nil {
 			return errors.Join(append(errs, err)...)
 		}
+	}
+	if !cutoff.IsZero() {
+		errs = append(errs, n.send(ctx, store.NotificationDeadline, cutoff, func() error {
+			return n.out.DeadlineReminder(ctx, cutoff)
+		}))
 	}
 	if daily {
 		errs = append(errs, n.daily(ctx, now, today))

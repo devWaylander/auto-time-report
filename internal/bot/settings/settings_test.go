@@ -28,6 +28,7 @@ func TestSettingsReminderButtonsSetDisplayedValue(t *testing.T) {
 	}{
 		{"ежедневное", 0, "set:daily", func(st store.Settings) bool { return st.DailyEnabled }},
 		{"недельное", 1, "set:weekly", func(st store.Settings) bool { return st.WeeklyEnabled }},
+		{"напоминание о таймшите", 2, "set:deadline", func(st store.Settings) bool { return st.DeadlineEnabled }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -90,6 +91,19 @@ func TestSettingsReminderButtonsSetDisplayedValue(t *testing.T) {
 			press(101, enable.CallbackData)
 			checkEnabled(true)
 		})
+	}
+}
+
+func TestDeadlineCommand(t *testing.T) {
+	b, requests := newSettingsHandler(t)
+	for _, tc := range []struct{ input, want string }{{"25:00", "14:00"}, {"13:30", "13:30"}} {
+		if !b.HandleCommand(t.Context(), "/deadline", tc.input) {
+			t.Fatal("/deadline not handled")
+		}
+		b.HandleCommand(t.Context(), "/settings", "")
+		if text := requests["sendMessage"].Get("text"); !strings.Contains(text, "вкл · "+tc.want) {
+			t.Fatalf("/deadline %s: settings = %q", tc.input, text)
+		}
 	}
 }
 

@@ -120,6 +120,7 @@ func TestEnsureUserCreatesDefaultSettings(t *testing.T) {
 	want := Settings{
 		UserID: u.ID, DailyEnabled: true, DailyTime: "19:00",
 		WeeklyEnabled: true, WeeklyWeekday: time.Friday, WeeklyTime: "16:00",
+		DeadlineEnabled: true, DeadlineTime: "14:00",
 	}
 	st.UpdatedAt = time.Time{}
 	if st != want {
@@ -143,7 +144,8 @@ func TestUpdateSettings(t *testing.T) {
 	st := Settings{
 		UserID: u.ID, DailyEnabled: false, DailyTime: "20:30",
 		WeeklyEnabled: true, WeeklyWeekday: time.Thursday, WeeklyTime: "15:00",
-		PausedUntil: paused,
+		DeadlineTime: "13:30",
+		PausedUntil:  paused,
 	}
 	if err := s.UpdateSettings(ctx, st); err != nil {
 		t.Fatal(err)

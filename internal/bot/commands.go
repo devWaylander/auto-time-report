@@ -100,6 +100,7 @@ var commands = []command{
 	{name: "settings", about: "напоминания и пауза"},
 	{name: "daily", example: "19:30", about: "время ежедневного напоминания"},
 	{name: "weekly", example: "пт 16:00", about: "день и время недельного предпросмотра"},
+	{name: "deadline", example: "14:00", about: "время напоминания к середине и концу месяца"},
 	{name: "vacation", example: "27.10-31.10", about: "отпуск без напоминаний", more: ", /vacation off - отменить"},
 	{name: "cancel", about: "отменить ожидание пароль-фразы"},
 	{name: "unlock", about: "снять блокировку после ошибки доступа"},

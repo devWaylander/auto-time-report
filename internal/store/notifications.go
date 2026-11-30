@@ -10,8 +10,9 @@ import (
 type NotificationKind string
 
 const (
-	NotificationDaily  NotificationKind = "daily"
-	NotificationWeekly NotificationKind = "weekly"
+	NotificationDaily    NotificationKind = "daily"
+	NotificationWeekly   NotificationKind = "weekly"
+	NotificationDeadline NotificationKind = "deadline"
 )
 
 // ClaimNotification атомарно занимает напоминание на дату: true - его ещё не отправляли и слать нужно,

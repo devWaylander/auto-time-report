@@ -359,7 +359,7 @@ func postButton(url string) []models.InlineKeyboardButton {
 
 // StatusKeyboard - "Статус" под напоминаниями и итогом отправки: присылает свежее превью отдельным
 // сообщением. Рядом "Пост", если передана ссылка
-func StatusKeyboard(postURL string) models.ReplyMarkup {
+func StatusKeyboard(postURL string) models.InlineKeyboardMarkup {
 	row := append([]models.InlineKeyboardButton{{Text: "📊 Статус", CallbackData: viewNew}}, postButton(postURL)...)
 	return models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{row}}
 }

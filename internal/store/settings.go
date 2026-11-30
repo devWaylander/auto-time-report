@@ -10,14 +10,16 @@ import (
 
 // Settings - настройки напоминаний пользователя
 type Settings struct {
-	UserID        int64
-	DailyEnabled  bool
-	DailyTime     string // ЧЧ:ММ в часовом поясе бота
-	WeeklyEnabled bool
-	WeeklyWeekday time.Weekday
-	WeeklyTime    string    // ЧЧ:ММ в часовом поясе бота
-	PausedUntil   time.Time // нулевое значение - паузы нет
-	UpdatedAt     time.Time
+	UserID          int64
+	DailyEnabled    bool
+	DailyTime       string // ЧЧ:ММ в часовом поясе бота
+	WeeklyEnabled   bool
+	WeeklyWeekday   time.Weekday
+	WeeklyTime      string // ЧЧ:ММ в часовом поясе бота
+	DeadlineEnabled bool
+	DeadlineTime    string    // ЧЧ:ММ в часовом поясе бота
+	PausedUntil     time.Time // нулевое значение - паузы нет
+	UpdatedAt       time.Time
 }
 
 // Vacation - отпуск, обе даты включительно
@@ -39,10 +41,10 @@ func (s *Store) Settings(ctx context.Context, userID int64) (Settings, error) {
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT user_id, daily_enabled, daily_time, weekly_enabled, weekly_weekday, weekly_time,
-		       paused_until, updated_at
+		       deadline_enabled, deadline_time, paused_until, updated_at
 		FROM user_settings WHERE user_id = ?`, userID,
 	).Scan(&st.UserID, &dailyEnabled, &st.DailyTime, &weeklyEnabled, &weekday, &st.WeeklyTime,
-		&pausedUntil, &updatedAt)
+		&st.DeadlineEnabled, &st.DeadlineTime, &pausedUntil, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Settings{}, ErrNotFound
 	}
@@ -67,10 +69,10 @@ func (s *Store) UpdateSettings(ctx context.Context, st Settings) error {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE user_settings
 		SET daily_enabled = ?, daily_time = ?, weekly_enabled = ?, weekly_weekday = ?, weekly_time = ?,
-		    paused_until = ?, updated_at = ?
+		    deadline_enabled = ?, deadline_time = ?, paused_until = ?, updated_at = ?
 		WHERE user_id = ?`,
 		boolToInt(st.DailyEnabled), st.DailyTime, boolToInt(st.WeeklyEnabled), int(st.WeeklyWeekday),
-		st.WeeklyTime, nullTime(st.PausedUntil), formatTime(time.Now()), st.UserID)
+		st.WeeklyTime, st.DeadlineEnabled, st.DeadlineTime, nullTime(st.PausedUntil), formatTime(time.Now()), st.UserID)
 	if err != nil {
 		return fmt.Errorf("update settings: %w", err)
 	}
