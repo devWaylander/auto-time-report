@@ -1265,6 +1265,21 @@ func TestTelegramProxy(t *testing.T) {
 	}
 }
 
+func TestSettingsRouting(t *testing.T) {
+	b, tg, _, _ := newTelegramBot(t)
+	b.handle(t.Context(), nil, &models.Update{Message: dm("/settings")})
+	data := buttonCallback(t, lastParam(tg.take(), "sendMessage", "reply_markup"), "Выключить ежедневное")
+
+	const cardID = 101
+	b.handle(t.Context(), nil, &models.Update{CallbackQuery: &models.CallbackQuery{
+		ID: "btn", From: models.User{ID: b.cfg.OwnerID}, Data: data,
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: cardID}},
+	}})
+	if id := lastParam(tg.take(), "editMessageText", "message_id"); id != strconv.Itoa(cardID) {
+		t.Fatalf("settings callback edited message %q, want %d", id, cardID)
+	}
+}
+
 // Меню видно в личке владельца, после ответа удаляются только команды предпросмотра
 func TestCommandMenu(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
