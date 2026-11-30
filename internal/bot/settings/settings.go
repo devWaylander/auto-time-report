@@ -29,10 +29,10 @@ func New(st *store.Store, userID int64, client *chat.Client, now func() time.Tim
 	return &Handler{store: st, userID: userID, chat: client, now: now}
 }
 
-func (b *Handler) HandleCommand(ctx context.Context, cmd, args string) bool {
+func (b *Handler) HandleCommand(ctx context.Context, cmd, args string, commandID int) bool {
 	switch cmd {
 	case "/settings":
-		b.sendSettings(ctx)
+		b.sendSettings(ctx, commandID)
 	case "/daily":
 		b.cmdDaily(ctx, args)
 	case "/deadline":
@@ -73,8 +73,8 @@ var weekdayNames = map[string]time.Weekday{
 	"пт": time.Friday, "сб": time.Saturday, "вс": time.Sunday,
 }
 
-func (b *Handler) sendSettings(ctx context.Context) {
-	text, markup, err := b.settingsView(ctx)
+func (b *Handler) sendSettings(ctx context.Context, commandID int) {
+	text, markup, err := b.settingsView(ctx, commandID)
 	if err != nil {
 		slog.Error("settings", "error", err)
 		b.chat.Notify(ctx, "⚠️ Ошибка чтения настроек, подробности в логах бота")
@@ -85,7 +85,7 @@ func (b *Handler) sendSettings(ctx context.Context) {
 	}
 }
 
-func (b *Handler) settingsView(ctx context.Context) (string, models.ReplyMarkup, error) {
+func (b *Handler) settingsView(ctx context.Context, commandID int) (string, models.ReplyMarkup, error) {
 	st, err := b.store.Settings(ctx, b.userID)
 	if err != nil {
 		return "", nil, err
@@ -94,7 +94,7 @@ func (b *Handler) settingsView(ctx context.Context) (string, models.ReplyMarkup,
 	if err != nil {
 		return "", nil, err
 	}
-	return renderSettings(st, vacations, b.now()), settingsKeyboard(st, b.now()), nil
+	return renderSettings(st, vacations, b.now()), settingsKeyboard(st, b.now(), commandID), nil
 }
 
 func renderSettings(st store.Settings, vacations []store.Vacation, now time.Time) string {
@@ -129,7 +129,7 @@ func renderSettings(st store.Settings, vacations []store.Vacation, now time.Time
 	return b.String()
 }
 
-func settingsKeyboard(st store.Settings, now time.Time) models.ReplyMarkup {
+func settingsKeyboard(st store.Settings, now time.Time, commandID int) models.ReplyMarkup {
 	reminderButton := func(name string, enabled bool, on, off string) models.InlineKeyboardButton {
 		if enabled {
 			return models.InlineKeyboardButton{Text: "Выключить " + name, CallbackData: off}
@@ -148,7 +148,7 @@ func settingsKeyboard(st store.Settings, now time.Time) models.ReplyMarkup {
 		{reminderButton("недельное", st.WeeklyEnabled, setWeeklyOn, setWeeklyOff)},
 		{reminderButton("напоминание о таймшите", st.DeadlineEnabled, setDeadlineOn, setDeadlineOff)},
 		pause,
-		{chat.HideButton()},
+		{chat.HideCommandButton(commandID)},
 	}}
 }
 
@@ -185,7 +185,7 @@ func (b *Handler) HandleCallback(ctx context.Context, cq *models.CallbackQuery, 
 		return true
 	}
 
-	text, markup, err := b.settingsView(ctx)
+	text, markup, err := b.settingsView(ctx, chat.HiddenCommandID(cq.Message.Message))
 	if err != nil {
 		slog.Error("settings", "error", err)
 		return true

@@ -58,7 +58,7 @@ func (b *Bot) onMessage(ctx context.Context, msg *models.Message) {
 	case "/unlock":
 		b.cmdUnlock(ctx)
 	default:
-		if b.settings.HandleCommand(ctx, cmd, args) {
+		if b.settings.HandleCommand(ctx, cmd, args, msg.ID) {
 			return
 		}
 		// Неизвестная "команда" может оказаться пароль-фразой, которая начинается со слэша
@@ -70,13 +70,14 @@ func (b *Bot) onMessage(ctx context.Context, msg *models.Message) {
 }
 
 func (b *Bot) onCallback(ctx context.Context, cq *models.CallbackQuery) {
-	if cq.From.ID != b.cfg.OwnerID {
+	msg := cq.Message.Message
+	if cq.From.ID != b.cfg.OwnerID || (msg != nil && msg.Chat.ID != b.cfg.OwnerID) {
 		b.chat.Answer(ctx, cq, "Нет доступа", false)
 		return
 	}
 	var messageID int
-	if cq.Message.Message != nil {
-		messageID = cq.Message.Message.ID
+	if msg != nil {
+		messageID = msg.ID
 	}
 
 	if b.settings.HandleCallback(ctx, cq, messageID) || b.Weeks.HandleCallback(ctx, cq, messageID, b) {

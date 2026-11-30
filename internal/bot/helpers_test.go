@@ -309,7 +309,7 @@ func deliverPost(ctx context.Context, b *Bot, post *models.Message, edited bool)
 func pressButton(ctx context.Context, b *Bot, messageID int, data string) {
 	b.handle(ctx, nil, &models.Update{CallbackQuery: &models.CallbackQuery{
 		ID: "cb", From: models.User{ID: b.cfg.OwnerID}, Data: data,
-		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: messageID}},
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: messageID, Chat: models.Chat{ID: b.cfg.OwnerID}}},
 	}})
 }
 

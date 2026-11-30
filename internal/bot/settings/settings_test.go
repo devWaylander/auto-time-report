@@ -47,7 +47,7 @@ func TestSettingsReminderButtonsSetDisplayedValue(t *testing.T) {
 			openSettings := func() models.InlineKeyboardButton {
 				t.Helper()
 				clear(requests)
-				if !handler.HandleCommand(ctx, "/settings", "") {
+				if !handler.HandleCommand(ctx, "/settings", "", 1) {
 					t.Fatal("/settings command was not handled")
 				}
 				return readButton("sendMessage")
@@ -97,10 +97,10 @@ func TestSettingsReminderButtonsSetDisplayedValue(t *testing.T) {
 func TestDeadlineCommand(t *testing.T) {
 	b, requests := newSettingsHandler(t)
 	for _, tc := range []struct{ input, want string }{{"25:00", "14:00"}, {"13:30", "13:30"}} {
-		if !b.HandleCommand(t.Context(), "/deadline", tc.input) {
+		if !b.HandleCommand(t.Context(), "/deadline", tc.input, 1) {
 			t.Fatal("/deadline not handled")
 		}
-		b.HandleCommand(t.Context(), "/settings", "")
+		b.HandleCommand(t.Context(), "/settings", "", 2)
 		if text := requests["sendMessage"].Get("text"); !strings.Contains(text, "вкл · "+tc.want) {
 			t.Fatalf("/deadline %s: settings = %q", tc.input, text)
 		}

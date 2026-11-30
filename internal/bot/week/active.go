@@ -239,6 +239,30 @@ func (b *Service) hideMessage(ctx context.Context, messageID int) bool {
 	return true
 }
 
+func (b *Service) onHide(ctx context.Context, cq *models.CallbackQuery, messageID int) {
+	answer := ""
+	if cq.Data != chat.HideCallback {
+		commandID := chat.HiddenCommandID(cq.Message.Message)
+		if commandID == 0 || chat.HideCommandButton(commandID).CallbackData != cq.Data {
+			b.chat.Answer(ctx, cq, "Кнопка устарела", false)
+			return
+		}
+		err := b.chat.Delete(ctx, b.chat.OwnerID, commandID)
+		if err != nil && !strings.Contains(err.Error(), "message to delete not found") {
+			if !strings.Contains(err.Error(), "message can't be deleted") {
+				slog.Warn("delete hidden command", "error", err)
+				b.chat.Answer(ctx, cq, "Не удалось удалить команду, можно повторить", false)
+				return
+			}
+			answer = "Telegram уже не разрешает удалить команду"
+		}
+	}
+	if !b.hideMessage(ctx, messageID) {
+		answer = "Не удалось скрыть сообщение"
+	}
+	b.chat.Answer(ctx, cq, answer, false)
+}
+
 func (b *Service) onPreviewButton(ctx context.Context, cq *models.CallbackQuery, messageID int) {
 	b.postMu.Lock()
 	defer b.postMu.Unlock()
@@ -266,12 +290,8 @@ func (b *Service) HandleCallback(ctx context.Context, cq *models.CallbackQuery, 
 	case cq.Data == viewNew:
 		b.chat.Answer(ctx, cq, "", false)
 		b.SendPreview(ctx, false)
-	case cq.Data == chat.HideCallback:
-		if !b.hideMessage(ctx, messageID) {
-			b.chat.Answer(ctx, cq, "Не удалось скрыть сообщение", false)
-			return true
-		}
-		b.chat.Answer(ctx, cq, "", false)
+	case cq.Data == chat.HideCallback || strings.HasPrefix(cq.Data, chat.HideCallback+":"):
+		b.onHide(ctx, cq, messageID)
 	default:
 		return false
 	}

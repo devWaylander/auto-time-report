@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 
 	tgbot "github.com/go-telegram/bot"
@@ -17,6 +18,32 @@ const HideCallback = "x"
 
 func HideButton() models.InlineKeyboardButton {
 	return models.InlineKeyboardButton{Text: "✖️ Скрыть", CallbackData: HideCallback}
+}
+
+func HideCommandButton(commandID int) models.InlineKeyboardButton {
+	button := HideButton()
+	if commandID > 0 {
+		button.CallbackData += ":" + strconv.Itoa(commandID)
+	}
+	return button
+}
+
+// HiddenCommandID берёт ID команды из клавиатуры самой карточки, которую вернул Telegram
+func HiddenCommandID(msg *models.Message) int {
+	if msg == nil || msg.ReplyMarkup == nil {
+		return 0
+	}
+	for _, row := range msg.ReplyMarkup.InlineKeyboard {
+		for _, button := range row {
+			if raw, ok := strings.CutPrefix(button.CallbackData, HideCallback+":"); ok {
+				id, err := strconv.Atoi(raw)
+				if err == nil && id > 0 && id < msg.ID {
+					return id
+				}
+			}
+		}
+	}
+	return 0
 }
 
 type Client struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,20 +55,72 @@ func TestCommandMenu(t *testing.T) {
 
 func TestSettingsRouting(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
-	b.handle(t.Context(), nil, &models.Update{Message: dm("/settings")})
-	data := buttonCallback(t, lastParam(tg.take(), "sendMessage", "reply_markup"), "Выключить ежедневное")
+	ctx := t.Context()
+	open := func(id int) string {
+		msg := dm("/settings")
+		msg.ID = id
+		b.handle(ctx, nil, &models.Update{Message: msg})
+		calls := tg.take()
+		if countMethod(calls, "deleteMessage") != 0 {
+			t.Fatal("opening settings deleted the command")
+		}
+		return lastParam(calls, "sendMessage", "reply_markup")
+	}
+	press := func(id int, keyboard, data string) []apiCall {
+		t.Helper()
+		msg := &models.Message{ID: id, Chat: models.Chat{ID: b.cfg.OwnerID}}
+		if err := json.Unmarshal([]byte(keyboard), &msg.ReplyMarkup); err != nil {
+			t.Fatal(err)
+		}
+		b.handle(ctx, nil, &models.Update{CallbackQuery: &models.CallbackQuery{
+			ID: "btn", From: models.User{ID: b.cfg.OwnerID}, Data: data,
+			Message: models.MaybeInaccessibleMessage{Message: msg},
+		}})
+		return tg.take()
+	}
+	checkDeleted := func(calls []apiCall, want ...string) {
+		t.Helper()
+		var ids []string
+		for _, c := range calls {
+			if c.method == "deleteMessage" {
+				ids = append(ids, c.params["message_id"])
+			}
+		}
+		if !slices.Equal(ids, want) {
+			t.Fatalf("deleted %v, want %v", ids, want)
+		}
+	}
 
-	const cardID = 101
-	pressButton(t.Context(), b, cardID, data)
-	calls := tg.take()
-	if id := lastParam(calls, "editMessageText", "message_id"); id != strconv.Itoa(cardID) {
-		t.Fatalf("settings callback edited message %q, want %d", id, cardID)
+	first, second := open(20), open(50)
+	calls := press(31, first, buttonCallback(t, first, "Выключить ежедневное"))
+	checkDeleted(calls)
+	if id := lastParam(calls, "editMessageText", "message_id"); id != "31" {
+		t.Fatalf("settings callback edited message %q, want 31", id)
 	}
-	hide := buttonCallback(t, lastParam(calls, "editMessageText", "reply_markup"), "✖️ Скрыть")
-	pressButton(t.Context(), b, cardID, hide)
-	if id := lastParam(tg.take(), "deleteMessage", "message_id"); id != strconv.Itoa(cardID) {
-		t.Fatalf("hide deleted message %q, want settings card %d", id, cardID)
+	first = lastParam(calls, "editMessageText", "reply_markup")
+	b = restartTestBot(t, b)
+	const hide = "✖️ Скрыть"
+	firstHide, secondHide := buttonCallback(t, first, hide), buttonCallback(t, second, hide)
+	checkDeleted(press(67, second, firstHide))
+	checkDeleted(press(31, first, firstHide), "20", "31")
+
+	// При временном сбое Telegram карточка остаётся с кнопкой для повторной попытки
+	tg.mu.Lock()
+	tg.temporaryFailure = "deleteMessage"
+	tg.mu.Unlock()
+	calls = press(67, second, secondHide)
+	checkDeleted(calls, "50")
+	if !strings.Contains(lastParam(calls, "answerCallbackQuery", "text"), "повторить") {
+		t.Fatalf("unexpected callback answer: %+v", calls)
 	}
+	tg.mu.Lock()
+	tg.temporaryFailure = ""
+	tg.mu.Unlock()
+	checkDeleted(press(67, second, secondHide), "50", "67")
+
+	// У карточек до обновления связь с командой отсутствует
+	pressButton(ctx, b, 82, "x")
+	checkDeleted(tg.take(), "82")
 }
 
 func TestAutoDeleteTimerChangesAreSilent(t *testing.T) {
