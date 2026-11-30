@@ -363,6 +363,19 @@ func (b *Bot) showPreviewLocked(ctx context.Context, submit bool, messageID int,
 
 // showActive обновляет сообщение на месте или сначала отправляет новое, затем убирает прежнее
 func (b *Bot) showActive(ctx context.Context, v weekView, next store.ActiveWeekView) error {
+	old := b.active
+	if next.MessageID == 0 && next.PostID == 0 && old.MessageID != 0 &&
+		old.WeekStart.Format(time.DateOnly) != next.WeekStart.Format(time.DateOnly) {
+		// Если старое превью уже нельзя удалить, используем его для новой недели
+		if err := b.deleteMessage(ctx, b.cfg.OwnerID, old.MessageID); err == nil || strings.Contains(err.Error(), "message to delete not found") {
+			b.clearActive(ctx)
+			old = store.ActiveWeekView{}
+		} else if err := b.editMessage(ctx, old.MessageID, v.text, v.markup); err == nil {
+			next.MessageID = old.MessageID
+			b.saveActive(ctx, next)
+			return nil
+		}
+	}
 	if next.MessageID == 0 {
 		msg, err := b.send(ctx, v.text, v.markup)
 		if err != nil {
@@ -375,15 +388,18 @@ func (b *Bot) showActive(ctx context.Context, v weekView, next store.ActiveWeekV
 		}
 		return err
 	}
-	old := b.active
-	b.active = next
-	if err := b.store.SaveActiveWeekView(context.WithoutCancel(ctx), b.userID, next); err != nil {
-		slog.Error("save active preview", "error", err)
-	}
+	b.saveActive(ctx, next)
 	if old.MessageID != 0 && old.MessageID != next.MessageID {
 		b.retireActive(ctx, old, next)
 	}
 	return nil
+}
+
+func (b *Bot) saveActive(ctx context.Context, next store.ActiveWeekView) {
+	b.active = next
+	if err := b.store.SaveActiveWeekView(context.WithoutCancel(ctx), b.userID, next); err != nil {
+		slog.Error("save active preview", "error", err)
+	}
 }
 
 func (b *Bot) retireActive(ctx context.Context, old, next store.ActiveWeekView) {

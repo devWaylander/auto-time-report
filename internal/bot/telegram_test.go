@@ -713,18 +713,17 @@ func TestMissingCurrentWeekPost(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := tg.take()
-	if text := lastParam(calls, "sendMessage", "text"); text != "📝 "+noWeekPostText {
+	if text := lastParam(calls, "editMessageText", "text"); text != "📝 "+noWeekPostText {
 		t.Fatalf("reminder = %q, want a missing current week post", text)
 	}
-	if markup := lastParam(calls, "sendMessage", "reply_markup"); !strings.Contains(markup, "В канал") ||
+	if markup := lastParam(calls, "editMessageText", "reply_markup"); !strings.Contains(markup, "В канал") ||
 		!strings.Contains(markup, fmt.Sprintf("https://t.me/c/1234567890/%d", old.ID)) || countMethod(calls, "getChat") != 0 {
 		t.Fatalf("reminder does not link to the last known post: %+v", calls)
 	}
 	if lastParam(calls, "deleteMessage", "message_id") != previousID ||
 		lastParam(calls, "editMessageText", "message_id") != previousID ||
-		!strings.Contains(lastParam(calls, "editMessageText", "text"), "прошлый предпросмотр") ||
-		lastParam(calls, "editMessageText", "reply_markup") != `{"inline_keyboard":[]}` {
-		t.Fatalf("old preview was not compacted: %+v", calls)
+		countMethod(calls, "sendMessage") != 0 || liveID(b) != previousID {
+		t.Fatalf("old preview was not reused for the missing post reminder: %+v", calls)
 	}
 
 	waitingID := liveID(b)
