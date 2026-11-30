@@ -55,7 +55,9 @@ func alignWeekRows(rows string) string {
 	var aligned strings.Builder
 	for _, row := range matched {
 		if row[4] != "" {
-			aligned.WriteString("<tr><td>" + row[4] + "</td></tr>")
+			aligned.WriteString("<tr><td>")
+			aligned.WriteString(row[4])
+			aligned.WriteString("</td></tr>")
 		} else {
 			aligned.WriteString(renderAlignedDayRow(row[1], row[2], row[3], durationWidth))
 		}
