@@ -144,7 +144,7 @@ func TestTimesheetDeadlineReminder(t *testing.T) {
 	}
 	calls := tg.take()
 	text := lastParam(calls, "sendMessage", "text")
-	const want = `🗓 До 18:00 нужно записать в Jira часы по 30.06 включительно
+	const want = `⏰ До 18:00 нужно записать в Jira часы по 30.06 включительно
 
 Отправка на проверку - в пятницу
 

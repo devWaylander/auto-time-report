@@ -72,7 +72,7 @@ func (b *Service) DeadlineReminder(ctx context.Context, cutoff time.Time) error 
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	text := fmt.Sprintf("🗓 До 18:00 нужно записать в Jira часы по %s включительно\n\n"+
+	text := fmt.Sprintf("⏰ До 18:00 нужно записать в Jira часы по %s включительно\n\n"+
 		"Отправка на проверку - в пятницу\n\n"+
 		"/submit → «✍️ Записать»", cutoff.Format("02.01"))
 	markup := StatusKeyboard(postURL(post.ChatID, post.MessageID))
@@ -173,5 +173,5 @@ func (b *Service) retireResolvedDailyReminders(ctx context.Context, report parse
 
 // WeeklyPreview - напоминание notify: превью недели с кнопками
 func (b *Service) WeeklyPreview(ctx context.Context) error {
-	return b.showPreview(ctx, true, "🗓 Конец рабочей недели, подготовлен предпросмотр перед отправкой")
+	return b.showPreview(ctx, true, "📅 Конец рабочей недели, подготовлен предпросмотр перед отправкой")
 }

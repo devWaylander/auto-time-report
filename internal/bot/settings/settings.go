@@ -109,7 +109,7 @@ func renderSettings(st store.Settings, vacations []store.Vacation, now time.Time
 	fmt.Fprintf(&b, "🔔 Ежедневное: %s · %s\n", onOff(st.DailyEnabled), st.DailyTime)
 	fmt.Fprintf(&b, "📅 Недельный предпросмотр: %s · %s %s\n", onOff(st.WeeklyEnabled),
 		strings.ToLower(calendar.ShortWeekday(st.WeeklyWeekday)), st.WeeklyTime)
-	fmt.Fprintf(&b, "🗓 Заполнение таймшита к середине и концу месяца: %s · %s\n", onOff(st.DeadlineEnabled), st.DeadlineTime)
+	fmt.Fprintf(&b, "⏰ Заполнение таймшита к середине и концу месяца: %s · %s\n", onOff(st.DeadlineEnabled), st.DeadlineTime)
 	if now.Before(st.PausedUntil) {
 		fmt.Fprintf(&b, "🔕 Пауза до %s\n", st.PausedUntil.In(now.Location()).Format("02.01 15:04"))
 	} else {
@@ -230,7 +230,7 @@ func (b *Handler) cmdDeadline(ctx context.Context, args string) {
 		b.chat.Notify(ctx, "⚠️ Настройки не сохранены")
 		return
 	}
-	b.chat.Notify(ctx, "🗓 Напоминание о заполнении таймшита к середине и концу месяца в "+args)
+	b.chat.Notify(ctx, "⏰ Напоминание о заполнении таймшита к середине и концу месяца в "+args)
 }
 
 func (b *Handler) cmdWeekly(ctx context.Context, args string) {
