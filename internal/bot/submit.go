@@ -65,7 +65,7 @@ func (b *Bot) onSubmitButton(ctx context.Context, cq *models.CallbackQuery, mess
 	post, err := b.currentWeekPost(ctx)
 	if err != nil || post.ID != postID || hashText(post.Text) != hash {
 		b.answer(ctx, cq, "Пост изменился, свежий предпросмотр ниже", false)
-		if err := b.showPreviewLocked(ctx, true, 0, ""); err != nil {
+		if err := b.showPreviewLocked(ctx, true, cardRequested, ""); err != nil {
 			slog.Error("refresh submit preview", "error", err)
 		}
 		return

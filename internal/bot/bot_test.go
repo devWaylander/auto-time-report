@@ -535,3 +535,29 @@ func TestPreviewPartialDay(t *testing.T) {
 		}
 	}
 }
+
+func TestArchivedWeekLayouts(t *testing.T) {
+	const header = "<b>Неделя 12.10-16.10.2026</b>\n"
+	const summary = "\n<b>Итого: 14ч</b>"
+	const savedText = header + "<pre>Пн 12.10  8ч        ☑️ вручную\nВт 13.10  6ч из 8ч  ☑️\n    ABC-1 4ч, ABC-2 2ч\n</pre>" + summary
+	const savedQuote = header + "<blockquote><code>Пн 12.10 8ч ☑️ вручную\nВт 13.10 6ч ☑️ норма 8ч\n    ABC-1 4ч, ABC-2 2ч</code></blockquote>" + summary
+	const displayedText = `<p><b>Неделя 12.10-16.10.2026</b></p><blockquote><table compact>` +
+		`<tr><td><code>Пн&#160;12.10&#160;· 8ч&#160;&#160;</code>☑️ вручную</td></tr>` +
+		`<tr><td><code>Вт&#160;13.10&#160;· 6ч&#160;&#160;</code>☑️ норма 8ч</td></tr>` +
+		`<tr><td>↳ ABC-1 4ч, ABC-2 2ч</td></tr></table></blockquote><p>&#8288;<br><b>Итого: 14ч</b></p>`
+	const savedTable = header + `<blockquote><table compact><tr><td>Пн 12.10</td><td>8ч</td><td>☑️</td></tr>` +
+		`<tr><td>Вт 13.10</td><td>7ч 30м</td><td>☑️ норма 8ч</td></tr><tr><td colspan="3">↳ ABC-1 7ч, ABC-2 30м</td></tr>` +
+		"</table></blockquote>\n<b>Итого: 15ч 30м</b>"
+	wantTable := `<p><b>Неделя 12.10-16.10.2026</b></p><blockquote><table compact>` +
+		`<tr><td><code>Пн&#160;12.10&#160;· 8ч` + strings.Repeat("&#160;", 6) + `</code>☑️</td></tr>` +
+		`<tr><td><code>Вт&#160;13.10&#160;· 7ч&#160;30м&#160;&#160;</code>☑️ норма 8ч</td></tr>` +
+		`<tr><td>↳ ABC-1 7ч, ABC-2 30м</td></tr></table></blockquote><p>&#8288;<br><b>Итого: 15ч 30м</b></p>`
+	for _, tc := range []struct{ input, want string }{
+		{savedText, displayedText}, {savedQuote, displayedText}, {savedTable, wantTable},
+	} {
+		got := weekTableMessage(formatWeekArchive(tc.input), false)
+		if got == nil || got.HTML != tc.want {
+			t.Errorf("archived layout for %s: %+v", tc.input, got)
+		}
+	}
+}

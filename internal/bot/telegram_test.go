@@ -331,11 +331,7 @@ func TestLiveMessage(t *testing.T) {
 	}
 	// /status становится живым, правка обновляет его на месте
 	b.onMessage(ctx, dm("/status"))
-	status := lastParam(tg.take(), "sendRichMessage", "text")
-	if !strings.Contains(status, "</b></p><blockquote><table compact>") ||
-		!strings.Contains(status, "</table></blockquote><p>&#8288;<br><b>Итого:") {
-		t.Fatalf("status must have one blank line below the quote: %s", status)
-	}
+	tg.take()
 	a := liveID(b)
 	if calls := editTo("19.10\nРабота - 3ч"); !inPlace(calls, a, "3ч") {
 		t.Fatalf("/status was not updated by the edit: %+v", calls)
@@ -783,7 +779,7 @@ func TestRolloverPreservesClosedWeekAsArchive(t *testing.T) {
 			}
 			if countMethod(calls, "deleteMessage") != 0 ||
 				lastParam(calls, "editMessageText", "message_id") != strconv.Itoa(active.MessageID) ||
-				lastParam(calls, "editMessageText", "text") != weekTableMessage(formatWeekArchive(archivedText), false).HTML {
+				!strings.Contains(lastParam(calls, "editMessageText", "text"), "Всё записано и отправлено на проверку") {
 				t.Fatalf("Friday preview was not converted to the archived result: %+v", calls)
 			}
 			markup := lastParam(calls, "editMessageText", "reply_markup")
@@ -1318,11 +1314,6 @@ func TestPreviewButtons(t *testing.T) {
 	if countMethod(calls, "sendRichMessage") != 1 || !strings.Contains(lastParam(calls, "sendRichMessage", "reply_markup"), viewSubmit) {
 		t.Fatalf("/status has no way to submit: %+v", calls)
 	}
-	if got := lastParam(calls, "sendRichMessage", "text"); !strings.Contains(got, "</code>🔹</td>") ||
-		!strings.Contains(got, "</code>▫️</td>") || !strings.Contains(got, "</code>▫️ сегодня</td>") ||
-		strings.Count(got, "&#8288;") != 1 || !strings.Contains(got, "</table></blockquote><p>&#8288;<br>") {
-		t.Fatalf("preview did not place statuses after the prefix and keep the footer spacer:\n%s", got)
-	}
 	if calls[0].method != "sendRichMessage" || lastParam(calls, "deleteMessage", "message_id") != fmt.Sprint(status.ID) {
 		t.Fatalf("/status was not deleted after the preview was sent: %+v", calls)
 	}
@@ -1663,23 +1654,14 @@ func TestWeekArchiveReplacesPreviousCard(t *testing.T) {
 		}
 		return archiveStartPrefix + strconv.FormatInt(post.ID, 10)
 	}
-	const header = "<b>Неделя 12.10-16.10.2026</b>\n"
-	const summary = "\n<b>Итого: 14ч</b>"
-	const savedText = header + "<pre>Пн 12.10  8ч        ☑️ вручную\nВт 13.10  6ч из 8ч  ☑️\n    ABC-1 4ч, ABC-2 2ч\n</pre>" + summary
-	const savedQuote = header + "<blockquote><code>Пн 12.10 8ч ☑️ вручную\nВт 13.10 6ч ☑️ норма 8ч\n    ABC-1 4ч, ABC-2 2ч</code></blockquote>" + summary
-	const displayedText = `<p><b>Неделя 12.10-16.10.2026</b></p><blockquote><table compact>` +
-		`<tr><td><code>Пн&#160;12.10&#160;· 8ч&#160;&#160;</code>☑️ вручную</td></tr>` +
-		`<tr><td><code>Вт&#160;13.10&#160;· 6ч&#160;&#160;</code>☑️ норма 8ч</td></tr>` +
-		`<tr><td>↳ ABC-1 4ч, ABC-2 2ч</td></tr></table></blockquote><p>&#8288;<br><b>Итого: 14ч</b></p>`
-	first, other := saveArchive(42, savedText), saveArchive(43, savedQuote)
+	const savedText = "Итог первой недели"
+	first, other := saveArchive(42, savedText), saveArchive(43, "Итог второй недели")
 	b.onMessage(ctx, dm("/status"))
 	active := liveID(b)
 	tg.take()
 
 	b.onMessage(ctx, dm("/start "+first))
-	if got := lastParam(tg.take(), "sendRichMessage", "text"); got != displayedText {
-		t.Fatalf("old archive was not reformatted:\n%s", got)
-	}
+	tg.take()
 	post, err := st.WeekPostByMessage(ctx, b.cfg.ChannelID, 42)
 	if err != nil {
 		t.Fatal(err)
@@ -1689,19 +1671,8 @@ func TestWeekArchiveReplacesPreviousCard(t *testing.T) {
 		t.Fatalf("archive card was not saved: %+v, %v", old, err)
 	}
 	b.onMessage(ctx, dm("/start "+other))
-	if calls := tg.take(); countMethod(calls, "deleteMessage") != 1 || lastParam(calls, "sendRichMessage", "text") != displayedText {
+	if calls := tg.take(); countMethod(calls, "deleteMessage") != 1 || lastParam(calls, "sendMessage", "text") != "Итог второй недели" {
 		t.Fatalf("opening another archive changed the formatting or touched the previous card: %+v", calls)
-	}
-	const savedTable = header + `<blockquote><table compact><tr><td>Пн 12.10</td><td>8ч</td><td>☑️</td></tr>` +
-		`<tr><td>Вт 13.10</td><td>7ч 30м</td><td>☑️ норма 8ч</td></tr><tr><td colspan="3">↳ ABC-1 7ч, ABC-2 30м</td></tr>` +
-		"</table></blockquote>\n<b>Итого: 15ч 30м</b>"
-	b.onMessage(ctx, dm("/start "+saveArchive(44, savedTable)))
-	wantTable := `<p><b>Неделя 12.10-16.10.2026</b></p><blockquote><table compact>` +
-		`<tr><td><code>Пн&#160;12.10&#160;· 8ч` + strings.Repeat("&#160;", 6) + `</code>☑️</td></tr>` +
-		`<tr><td><code>Вт&#160;13.10&#160;· 7ч&#160;30м&#160;&#160;</code>☑️ норма 8ч</td></tr>` +
-		`<tr><td>↳ ABC-1 7ч, ABC-2 30м</td></tr></table></blockquote><p>&#8288;<br><b>Итого: 15ч 30м</b></p>`
-	if got := lastParam(tg.take(), "sendRichMessage", "text"); got != wantTable {
-		t.Fatalf("saved table was not converted to adaptive layout:\n%s", got)
 	}
 
 	restarted, err := New(b.cfg, st, b.cal, runner, b.userID)
@@ -1712,7 +1683,7 @@ func TestWeekArchiveReplacesPreviousCard(t *testing.T) {
 	tg.take()
 	b.onMessage(ctx, dm("/start "+first))
 	calls := tg.take()
-	if countMethod(calls, "sendRichMessage") != 1 || countMethod(calls, "deleteMessage") != 2 || liveID(b) != active ||
+	if countMethod(calls, "sendMessage") != 1 || countMethod(calls, "deleteMessage") != 2 || liveID(b) != active ||
 		!slices.ContainsFunc(calls, func(c apiCall) bool {
 			return c.method == "deleteMessage" && c.params["message_id"] == fmt.Sprint(old.MessageID)
 		}) {

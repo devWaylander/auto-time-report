@@ -656,12 +656,9 @@ func (b *Bot) DailyReminder(ctx context.Context, date time.Time) error {
 	week := calendar.WeekStart(date)
 	post, err := b.store.WeekPostForWeek(ctx, b.userID, week)
 	if errors.Is(err, store.ErrNotFound) {
-		if b.active.WeekStart.Format(time.DateOnly) == week.Format(time.DateOnly) && b.active.Header != "" {
-			return nil
-		}
 		view := b.viewOf(ctx, weekState{}, errNoPost, false, "")
 		view.text = "📝 " + view.text
-		return b.showActive(ctx, view, store.ActiveWeekView{WeekStart: week})
+		return b.showActive(ctx, missingPostReminder, view, store.ActiveWeekView{WeekStart: week})
 	}
 	if err != nil {
 		return err

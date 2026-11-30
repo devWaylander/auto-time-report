@@ -340,10 +340,10 @@ func (b *Bot) updateKnownPost(ctx context.Context, post store.WeekPost) (store.W
 func (b *Bot) showPreview(ctx context.Context, submit bool, header string) error {
 	b.postMu.Lock()
 	defer b.postMu.Unlock()
-	return b.showPreviewLocked(ctx, submit, 0, header)
+	return b.showPreviewLocked(ctx, submit, cardRequested, header)
 }
 
-func (b *Bot) showPreviewLocked(ctx context.Context, submit bool, messageID int, header string) error {
+func (b *Bot) showPreviewLocked(ctx context.Context, submit bool, event cardEvent, header string) error {
 	week := calendar.WeekStart(b.now())
 	w, err := b.loadWeek(ctx)
 	if err == nil {
@@ -352,74 +352,13 @@ func (b *Bot) showPreviewLocked(ctx context.Context, submit bool, messageID int,
 	v := b.viewOf(ctx, w, err, submit, header)
 	b.syncWeekArchive(ctx, w.post, v, nil)
 	if v.live || errors.Is(err, errNoPost) {
-		return b.showActive(ctx, v, store.ActiveWeekView{
-			MessageID: messageID, PostID: w.post.ID, WeekStart: week,
+		return b.showActive(ctx, event, v, store.ActiveWeekView{
+			PostID: w.post.ID, WeekStart: week,
 			Problems: v.problems, Submit: submit, Header: header,
 		})
 	}
 	_, err = b.send(ctx, v.text, v.markup)
 	return err
-}
-
-// showActive обновляет активную карточку и сохраняет итог закрытой недели при переходе
-func (b *Bot) showActive(ctx context.Context, v weekView, next store.ActiveWeekView) error {
-	old := b.active
-	rollover := old.MessageID != 0 && old.WeekStart.Format(time.DateOnly) != next.WeekStart.Format(time.DateOnly)
-	var archive store.WeekArchive
-	if rollover && old.PostID != 0 {
-		var err error
-		archive, err = b.store.WeekArchive(ctx, b.userID, b.cfg.ChannelID, old.PostID)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-	}
-	if archive.Text != "" {
-		next.MessageID = 0
-	} else if rollover && next.MessageID == 0 && next.PostID == 0 {
-		// Если старое превью уже нельзя удалить, используем его для новой недели
-		if err := b.deleteMessage(ctx, b.cfg.OwnerID, old.MessageID); err == nil || strings.Contains(err.Error(), "message to delete not found") {
-			b.clearActive(ctx)
-			old = store.ActiveWeekView{}
-		} else if err := b.editMessage(ctx, old.MessageID, v.text, v.markup); err == nil {
-			next.MessageID = old.MessageID
-			b.saveActive(ctx, next)
-			return nil
-		}
-	}
-	if next.MessageID == 0 {
-		msg, err := b.send(ctx, v.text, v.markup)
-		if err != nil {
-			return err
-		}
-		next.MessageID = msg.ID
-	} else if err := b.editMessage(ctx, next.MessageID, v.text, v.markup); err != nil {
-		if strings.Contains(err.Error(), "message to edit not found") {
-			b.clearActive(ctx)
-		}
-		return err
-	}
-	b.saveActive(ctx, next)
-	if archive.Text != "" {
-		b.archiveActive(ctx, old, archive)
-	} else if old.MessageID != 0 && old.MessageID != next.MessageID {
-		b.retireActive(ctx, old, next)
-	}
-	return nil
-}
-
-func (b *Bot) saveActive(ctx context.Context, next store.ActiveWeekView) {
-	b.active = next
-	if err := b.store.SaveActiveWeekView(context.WithoutCancel(ctx), b.userID, next); err != nil {
-		slog.Error("save active preview", "error", err)
-	}
-}
-
-func (b *Bot) retireActive(ctx context.Context, old, next store.ActiveWeekView) {
-	text := "Предпросмотр устарел"
-	if old.WeekStart.Format(time.DateOnly) != next.WeekStart.Format(time.DateOnly) {
-		text = fmt.Sprintf("Неделя с %s · прошлый предпросмотр", old.WeekStart.Format("02.01.2006"))
-	}
-	b.retireMessage(ctx, old.MessageID, text)
 }
 
 // retireMessage удаляет старое сообщение или сворачивает его до одной строки без кнопок
@@ -450,22 +389,20 @@ func (b *Bot) onPostChanged(ctx context.Context, post store.WeekPost, msg *model
 		b.removeResolvedDailyReminders(ctx, w.report, next.WeekStart)
 	}
 	active := b.active
-	sameWeek := active.WeekStart.Format(time.DateOnly) == next.WeekStart.Format(time.DateOnly)
-	if sameWeek {
+	if sameDay(active.WeekStart, next.WeekStart) {
 		next.Submit, next.Header = active.Submit, active.Header
 	}
 	v := b.viewOf(ctx, w, err, next.Submit, next.Header)
 	b.syncWeekArchive(ctx, post, v, msg)
-	if !v.live || active.MessageID == 0 && v.problems == "" {
+	if !v.live {
 		return
 	}
-	next.Problems = v.problems
-	// Новый пост без проблем переиспользует карточку, если в ней нет итога прошлой недели
-	if v.problems == "" || sameWeek && (active.PostID == 0 && err == nil ||
-		active.PostID == post.ID && v.problems == active.Problems) {
-		next.MessageID = active.MessageID
+	event := postChanged
+	if err != nil {
+		event = postInvalid
 	}
-	if err := b.showActive(ctx, v, next); err != nil {
+	next.Problems = v.problems
+	if err := b.showActive(ctx, event, v, next); err != nil {
 		slog.Warn("update active preview", "error", err)
 	}
 }
@@ -726,7 +663,7 @@ func (b *Bot) onPreviewButton(ctx context.Context, cq *models.CallbackQuery, mes
 		header, submit = "", false
 	}
 	b.answer(ctx, cq, "Обновлено", false)
-	if err := b.showPreviewLocked(ctx, submit, messageID, header); err != nil {
+	if err := b.showPreviewLocked(ctx, submit, cardRefreshed, header); err != nil {
 		slog.Error("refresh preview", "error", err)
 	}
 }
