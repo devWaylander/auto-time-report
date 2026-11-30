@@ -2,70 +2,17 @@ package bot
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/devWaylander/auto-time-report/internal/calendar"
-	"github.com/devWaylander/auto-time-report/internal/corp"
-	"github.com/devWaylander/auto-time-report/internal/jira"
+	"github.com/go-telegram/bot/models"
+
+	"github.com/devWaylander/auto-time-report/internal/secret"
 )
-
-var tz = time.FixedZone("UTC+7", 7*60*60)
-
-// fixedClock - "сейчас" для тестов: пятница 23.10.2026, полдень
-func fixedClock() time.Time {
-	return time.Date(2026, 10, 23, 12, 0, 0, 0, tz)
-}
-
-func day(m time.Month, d int) time.Time {
-	return time.Date(2026, m, d, 0, 0, 0, 0, tz)
-}
-
-type weekdays struct{}
-
-func (weekdays) Day(_ context.Context, date time.Time) (calendar.DayKind, error) {
-	if wd := date.Weekday(); wd == time.Saturday || wd == time.Sunday {
-		return calendar.Off, nil
-	}
-	return calendar.Working, nil
-}
-
-func TestDescribeError(t *testing.T) {
-	if got := describeError(corp.ErrBadPassphrase); !strings.Contains(got, "не подошла") {
-		t.Errorf("bad passphrase: %s", got)
-	}
-	auth := fmt.Errorf("check: %w", jira.ErrAuth)
-	if !isAuthError(auth) || !strings.Contains(describeError(auth), "/unlock") {
-		t.Errorf("auth error: %s", describeError(auth))
-	}
-	if !isAuthError(corp.ErrVPNAuth) {
-		t.Error("vpn auth error is not recognized")
-	}
-	if got := describeError(errors.New("<script>")); strings.Contains(got, "<script>") {
-		t.Errorf("error text is not escaped: %s", got)
-	}
-}
-
-func TestRenderOutcome(t *testing.T) {
-	o := corp.Outcome{
-		Worklogs: []corp.WorklogResult{
-			{Job: corp.WorklogJob{IssueKey: "ABC-1", Date: day(10, 19), Duration: 8 * time.Hour}, Status: corp.StatusCreated},
-			{Job: corp.WorklogJob{IssueKey: "ABC-1", Date: day(10, 20), Duration: 8 * time.Hour}, Status: corp.StatusFailed},
-			{Job: corp.WorklogJob{IssueKey: "ABC-1", Date: day(10, 21), Duration: 8 * time.Hour}, Status: corp.StatusSkipped},
-		},
-		Approved:    []int64{228},
-		CalendarURL: "https://jira.example.com/secure/WorklogPROWorklogCalendar!default.jspa",
-	}
-	text := renderOutcome(o, errors.New("boom"))
-	for _, want := range []string{"Остановлено", "19.10 ABC-1 8ч - записано", "20.10 ABC-1 8ч - ошибка", "21.10 ABC-1 8ч - очередь не дошла", "Период 228"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("outcome has no %q:\n%s", want, text)
-		}
-	}
-}
 
 func TestRedact(t *testing.T) {
 	b := &Bot{cfg: Config{Token: "123:secret-token"}}
@@ -75,41 +22,63 @@ func TestRedact(t *testing.T) {
 	}
 }
 
-func TestWeekStart(t *testing.T) {
-	for d, want := range map[time.Time]time.Time{
-		day(10, 19): day(10, 19),
-		day(10, 23): day(10, 19),
-		day(10, 25): day(10, 19),
-		day(10, 26): day(10, 26),
-	} {
-		if got := calendar.WeekStart(d); !got.Equal(want) {
-			t.Errorf("weekStart(%s) = %s, want %s", d.Format("02.01"), got.Format("02.01"), want.Format("02.01"))
+// Все запросы к Bot API идут через прокси из конфига, а его пароль не попадает в логи
+func TestTelegramProxy(t *testing.T) {
+	tg := &fakeTelegram{}
+	var proxied atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") == "" {
+			w.WriteHeader(http.StatusProxyAuthRequired)
+			return
 		}
+		proxied.Add(1)
+		tg.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfg, st, userID := testBotConfig(t)
+	// Сам Bot API недоступен: без прокси бот не стартует
+	cfg.ServerURL = "http://telegram.invalid"
+	cfg.ProxyURL = secret.String("http://bot:s3cret@" + strings.TrimPrefix(proxy.URL, "http://"))
+	b, err := New(cfg, st, weekdays{}, &fakeRunner{}, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxied.Load() == 0 || countMethod(tg.take(), "getMe") != 1 {
+		t.Fatalf("getMe did not go through the proxy: proxied=%d", proxied.Load())
+	}
+	if got := b.redact("proxyconnect: http://bot:s3cret@host"); strings.Contains(got, "s3cret") {
+		t.Fatalf("redact = %q", got)
+	}
+
+	cfg.ProxyURL = "ss://bot:s3cret@host:1"
+	if _, err := New(cfg, st, weekdays{}, &fakeRunner{}, userID); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("bad proxy: err = %v", err)
 	}
 }
 
-func TestRefusal(t *testing.T) {
-	b := &Bot{clock: fixedClock}
-	if r := b.refusalLocked(); r != "" {
-		t.Fatalf("unexpected refusal: %s", r)
+func TestStrangersAreIgnored(t *testing.T) {
+	b, tg, runner, _ := newTelegramBot(t)
+	ctx := context.Background()
+	b.pending = &pendingSubmit{postID: 1, hash: "x", promptID: 7, expires: fixedClock().Add(time.Minute)}
+
+	stranger := &models.Message{ID: 1, From: &models.User{ID: 666}, Chat: models.Chat{ID: 666}, Text: "/status"}
+	b.onMessage(ctx, stranger)
+	// Владелец пишет в группе, а не в личке
+	b.onMessage(ctx, &models.Message{ID: 2, From: &models.User{ID: 42}, Chat: models.Chat{ID: -555}, Text: "фраза"})
+	// Пост в чужом канале
+	deliverPost(ctx, b, &models.Message{ID: 3, Chat: models.Chat{ID: -999}, Text: "19.10\nРабота - 8ч"}, false)
+
+	if calls := tg.take(); len(calls) != 0 {
+		t.Fatalf("bot reacted to strangers: %+v", calls)
 	}
-	for range maxAttemptsPerHour {
-		b.attempts = append(b.attempts, b.clock())
+	if runner.passphrase != "" || b.pending == nil {
+		t.Fatal("stranger's message was taken as passphrase")
 	}
-	if b.refusalLocked() == "" {
-		t.Fatal("no refusal after too many attempts")
-	}
-	b.attempts = []time.Time{b.clock().Add(-2 * time.Hour)}
-	if r := b.refusalLocked(); r != "" || len(b.attempts) != 0 {
-		t.Fatalf("old attempts not pruned: %q %v", r, b.attempts)
-	}
-	b.locked = true
-	if !strings.Contains(b.refusalLocked(), "/unlock") {
-		t.Fatal("no refusal while locked")
+
+	b.onCallback(ctx, &models.CallbackQuery{ID: "cb", From: models.User{ID: 666}, Data: "s:1:x:1"})
+	calls := tg.take()
+	if len(calls) != 1 || calls[0].method != "answerCallbackQuery" {
+		t.Fatalf("stranger's callback: %+v", calls)
 	}
 }
-
-// Под ошибками в посте - кнопка на сам пост, ссылка в тексте не нужна
-// День, где в Jira не то, что в посте, помечен и показывает время из Jira, в том числе если запись из
-// поста пропала
-// День с двумя задачами, одна уже в Jira: день помечен как записанный частично, к записи - вторая

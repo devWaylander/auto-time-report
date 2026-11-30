@@ -293,6 +293,7 @@ func TestPostURL(t *testing.T) {
 	}
 }
 
+// Под ошибками в посте - кнопка на сам пост, ссылка в тексте не нужна
 func TestPreviewErrorsHavePostButton(t *testing.T) {
 	b, st := newTestWeek(t, nil)
 	ctx := context.Background()
@@ -309,6 +310,8 @@ func TestPreviewErrorsHavePostButton(t *testing.T) {
 	}
 }
 
+// День, где в Jira не то, что в посте, помечен и показывает время из Jira, в том числе если запись из
+// поста пропала
 func TestPreviewShowsJiraMismatch(t *testing.T) {
 	b, st := newTestWeek(t, nil)
 	ctx := context.Background()
@@ -337,6 +340,7 @@ func TestPreviewShowsJiraMismatch(t *testing.T) {
 	}
 }
 
+// День с двумя задачами, одна уже в Jira: день помечен как записанный частично, к записи - вторая
 func TestPreviewPartialDay(t *testing.T) {
 	b, st := newTestWeek(t, nil)
 	ctx := context.Background()

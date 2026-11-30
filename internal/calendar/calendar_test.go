@@ -70,3 +70,18 @@ func TestNorm(t *testing.T) {
 		t.Fatal("unexpected norms")
 	}
 }
+
+func TestWeekStart(t *testing.T) {
+	loc := time.FixedZone("UTC+7", 7*60*60)
+	day := func(d int) time.Time { return time.Date(2026, time.October, d, 0, 0, 0, 0, loc) }
+	for d, want := range map[time.Time]time.Time{
+		day(19): day(19),
+		day(23): day(19),
+		day(25): day(19),
+		day(26): day(26),
+	} {
+		if got := WeekStart(d); !got.Equal(want) {
+			t.Errorf("weekStart(%s) = %s, want %s", d.Format("02.01"), got.Format("02.01"), want.Format("02.01"))
+		}
+	}
+}
