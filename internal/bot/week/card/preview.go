@@ -160,7 +160,7 @@ func (in Preview) Render() string {
 		b.WriteString("\n✅ В Jira есть всё из поста")
 	}
 	if in.Submit && in.Unfilled && (in.Pending > 0 || in.Unapproved > 0) {
-		b.WriteString("\nНа проверку после заполнения всех рабочих дней")
+		b.WriteString("\n\nНа проверку после заполнения всех рабочих дней")
 	}
 	return b.String()
 }
