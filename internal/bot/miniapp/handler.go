@@ -46,7 +46,7 @@ func Keyboard(urlBase *url.URL, markup models.InlineKeyboardMarkup, postID int64
 		query.Set("archive", "1")
 	}
 	u.RawQuery = query.Encode()
-	row := []models.InlineKeyboardButton{{Text: "Открыть превью", WebApp: &models.WebAppInfo{URL: u.String()}}}
+	row := []models.InlineKeyboardButton{{Text: "Открыть предпросмотр", WebApp: &models.WebAppInfo{URL: u.String()}}}
 	markup.InlineKeyboard = append([][]models.InlineKeyboardButton{row}, markup.InlineKeyboard...)
 	return markup
 }
@@ -99,7 +99,7 @@ func (b *Handler) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validMiniAppOwner(string(data), b.Token.Reveal(), b.OwnerID, b.Now()) {
-		http.Error(w, "Открой превью заново из чата с ботом", http.StatusUnauthorized)
+		http.Error(w, "Для нового входа нужно повторно открыть предпросмотр из чата с ботом", http.StatusUnauthorized)
 		return
 	}
 	query := r.URL.Query()
@@ -112,7 +112,7 @@ func (b *Handler) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	text, err := b.Preview(ctx, postID, query.Get("archive") == "1", query.Get("submit") == "1")
 	if errors.Is(err, store.ErrNotFound) {
-		http.Error(w, "Предпросмотр устарел. Обнови статус в боте", http.StatusNotFound)
+		http.Error(w, "Предпросмотр устарел. Актуальный статус доступен в боте по команде /status", http.StatusNotFound)
 		return
 	}
 	if err != nil {

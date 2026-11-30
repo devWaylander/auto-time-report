@@ -16,14 +16,14 @@
   <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
 </head>
 <body>
-  <main aria-live="polite">Загружаю предпросмотр…</main>
+  <main aria-live="polite">Загрузка предпросмотра…</main>
   <script nonce="{{.}}">
     const app = window.Telegram?.WebApp;
     const content = document.querySelector('main');
     async function loadPreview() {
       app?.ready();
       if (!app?.initData) {
-        content.textContent = 'Открой превью из чата с ботом';
+        content.textContent = 'Предпросмотр доступен из чата с ботом';
         return;
       }
       try {

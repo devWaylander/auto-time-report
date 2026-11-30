@@ -66,7 +66,7 @@ func (b *Service) showUnclosedWeek(ctx context.Context, post store.WeekPost, ref
 		}
 	}
 	if post.UnclosedNoticeID == 0 {
-		text := fmt.Sprintf("📝 Неделя с %s ещё не закрыта в Jira. Заверши отправку из её карточки.", week.Format("02.01"))
+		text := fmt.Sprintf("📝 Неделя с %s ещё не закрыта в Jira\nЗавершить отправку можно из карточки недели", week.Format("02.01"))
 		msg, err := b.chat.Send(ctx, text, StatusKeyboard(postURL(post.ChatID, post.MessageID)))
 		if err != nil {
 			return true, err

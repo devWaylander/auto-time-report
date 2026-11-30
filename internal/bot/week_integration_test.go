@@ -144,7 +144,8 @@ func TestTimesheetDeadlineReminder(t *testing.T) {
 	}
 	calls := tg.take()
 	text := lastParam(calls, "sendMessage", "text")
-	if !strings.Contains(text, "по 30.06 включительно") || !strings.Contains(text, "«✍️ Записать»") || !strings.Contains(text, "в пятницу") {
+	const want = "🗓 До 18:00 нужно записать в Jira часы по 30.06 включительно\n/submit → «✍️ Записать»\nОтправка на проверку — в пятницу"
+	if text != want {
 		t.Fatalf("deadline message = %q", text)
 	}
 	b = restartTestBot(t, b)
