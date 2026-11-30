@@ -173,7 +173,7 @@ func TestPreviewInputAndRender(t *testing.T) {
 		t.Fatalf("pending %d unapproved %d unfilled %v", in.Pending, in.Unapproved, in.Unfilled)
 	}
 
-	text := renderPreview(in)
+	text := in.Render()
 	if n := strings.Count(text, "сегодня"); n != 1 {
 		t.Errorf("today is marked %d times:\n%s", n, text)
 	}
@@ -190,15 +190,6 @@ func TestPreviewInputAndRender(t *testing.T) {
 	}
 	if strings.Contains(text, "<b>важное</b>") {
 		t.Error("post text must not leak into the preview as HTML")
-	}
-}
-
-func TestWeekTablePreservesUnsupportedArchiveRows(t *testing.T) {
-	const rows = `<tr><td>Пн 19.10</td><td>8ч</td><td>☑️</td></tr><tr><td colspan="3"><b>Примечание</b></td></tr>`
-	rich := weekTableMessage("<b>Неделя 19.10-23.10.2026</b>\n"+weekDaysOpen+rows+weekDaysClose+"\n<b>Итого: 8ч</b>", false)
-	want := strings.Replace(rows, "☑️</td>", "☑️&#8288;</td>", 1)
-	if rich == nil || !strings.Contains(rich.HTML, weekDaysOpen+want+weekDaysClose) {
-		t.Fatalf("unsupported archive table was changed: %+v", rich)
 	}
 }
 
@@ -246,31 +237,6 @@ func TestPreviewApprovalWaitsForFilledWeek(t *testing.T) {
 	}
 	if rows := markup.(models.InlineKeyboardMarkup).InlineKeyboard; len(rows) != 2 || rows[0][0].CallbackData != viewSubmit {
 		t.Errorf("status keyboard = %v, want submit above refresh", rows)
-	}
-}
-
-func TestRenderShortfall(t *testing.T) {
-	text := renderPreview(previewInput{
-		Days: []dayLine{
-			{Date: day(10, 19), Kind: calendar.Working, Total: 8 * time.Hour, Worklogs: 1},
-			{Date: day(10, 20), Kind: calendar.Working, Total: 6 * time.Hour, Worklogs: 1},
-			{Date: day(10, 21), Kind: calendar.Working, Total: 2 * time.Hour, Worklogs: 1, Vacation: true},
-			{Date: day(10, 23), Kind: calendar.Short, Total: 6*time.Hour + 30*time.Minute, Worklogs: 1},
-			{Date: day(10, 24), Kind: calendar.Off, Total: 2 * time.Hour, Worklogs: 1},
-		},
-		Pending: 1,
-	})
-	for _, want := range []string{
-		"<tr><td>Пн 19.10</td><td>8ч</td><td>🔹</td></tr>",
-		"<tr><td>Вт 20.10</td><td>6ч</td><td>🔹 норма 8ч</td></tr>",
-		"<tr><td>Ср 21.10</td><td>2ч</td><td>🔹</td></tr>",
-		"<tr><td>Пт 23.10</td><td>6ч 30м</td><td>🔹 норма 7ч · сокращённый</td></tr>",
-		"<tr><td>Сб 24.10</td><td>2ч</td><td>🔹 выходной</td></tr>",
-		"⚠️ Недобор: Вт-2ч, Пт-30м\n",
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("preview has no %q:\n%s", want, text)
-		}
 	}
 }
 
@@ -488,31 +454,6 @@ func TestPreviewShowsJiraMismatch(t *testing.T) {
 	}
 }
 
-// Если превью захватывает две недели, "Пн" неоднозначен: в недоборе к дню недели добавляется дата
-func TestRenderShortfallTwoWeeks(t *testing.T) {
-	text := renderPreview(previewInput{Days: []dayLine{
-		{Date: day(10, 23), Kind: calendar.Working, Total: 7 * time.Hour, Worklogs: 1},
-		{Date: day(10, 26), Kind: calendar.Working, Total: 6 * time.Hour, Worklogs: 1},
-	}})
-	if !strings.Contains(text, "⚠️ Недобор: Пт 23.10-1ч, Пн 26.10-2ч\n") {
-		t.Errorf("two-week shortfall:\n%s", text)
-	}
-}
-
-// Сегодняшний день с записями, ещё не в Jira, помечен карандашом: он ещё дописывается
-func TestRenderTodayPencil(t *testing.T) {
-	text := renderPreview(previewInput{Today: day(10, 21), Pending: 2, Days: []dayLine{
-		{Date: day(10, 20), Kind: calendar.Working, Total: 8 * time.Hour, Worklogs: 1},
-		{Date: day(10, 21), Kind: calendar.Working, Total: 8 * time.Hour, Worklogs: 1},
-		{Date: day(10, 22), Kind: calendar.Working},
-	}})
-	for _, want := range []string{"<tr><td>Вт 20.10</td><td>8ч</td><td>🔹</td></tr>", "<tr><td>Ср 21.10</td><td>8ч</td><td>✏️ сегодня</td></tr>", "<tr><td>Чт 22.10</td><td></td><td>▫️</td></tr></table></blockquote>"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("preview has no %q:\n%s", want, text)
-		}
-	}
-}
-
 // День с двумя задачами, одна уже в Jira: день помечен как записанный частично, к записи - вторая
 func TestPreviewPartialDay(t *testing.T) {
 	b, st := newTestBot(t, nil)
@@ -532,32 +473,6 @@ func TestPreviewPartialDay(t *testing.T) {
 	for _, want := range []string{"<tr><td>Вт 20.10</td><td>8ч</td><td>🔸</td></tr>", "ABC-1 6ч, XYZ-101 2ч", "К записи в Jira: 1"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("preview has no %q:\n%s", want, text)
-		}
-	}
-}
-
-func TestArchivedWeekLayouts(t *testing.T) {
-	const header = "<b>Неделя 12.10-16.10.2026</b>\n"
-	const summary = "\n<b>Итого: 14ч</b>"
-	const savedText = header + "<pre>Пн 12.10  8ч        ☑️ вручную\nВт 13.10  6ч из 8ч  ☑️\n    ABC-1 4ч, ABC-2 2ч\n</pre>" + summary
-	const savedQuote = header + "<blockquote><code>Пн 12.10 8ч ☑️ вручную\nВт 13.10 6ч ☑️ норма 8ч\n    ABC-1 4ч, ABC-2 2ч</code></blockquote>" + summary
-	const displayedText = `<p><b>Неделя 12.10-16.10.2026</b></p><blockquote><table compact>` +
-		`<tr><td><code>Пн&#160;12.10&#160;· 8ч&#160;&#160;</code>☑️ вручную</td></tr>` +
-		`<tr><td><code>Вт&#160;13.10&#160;· 6ч&#160;&#160;</code>☑️ норма 8ч</td></tr>` +
-		`<tr><td>↳ ABC-1 4ч, ABC-2 2ч</td></tr></table></blockquote><p>&#8288;<br><b>Итого: 14ч</b></p>`
-	const savedTable = header + `<blockquote><table compact><tr><td>Пн 12.10</td><td>8ч</td><td>☑️</td></tr>` +
-		`<tr><td>Вт 13.10</td><td>7ч 30м</td><td>☑️ норма 8ч</td></tr><tr><td colspan="3">↳ ABC-1 7ч, ABC-2 30м</td></tr>` +
-		"</table></blockquote>\n<b>Итого: 15ч 30м</b>"
-	wantTable := `<p><b>Неделя 12.10-16.10.2026</b></p><blockquote><table compact>` +
-		`<tr><td><code>Пн&#160;12.10&#160;· 8ч` + strings.Repeat("&#160;", 6) + `</code>☑️</td></tr>` +
-		`<tr><td><code>Вт&#160;13.10&#160;· 7ч&#160;30м&#160;&#160;</code>☑️ норма 8ч</td></tr>` +
-		`<tr><td>↳ ABC-1 7ч, ABC-2 30м</td></tr></table></blockquote><p>&#8288;<br><b>Итого: 15ч 30м</b></p>`
-	for _, tc := range []struct{ input, want string }{
-		{savedText, displayedText}, {savedQuote, displayedText}, {savedTable, wantTable},
-	} {
-		got := weekTableMessage(formatWeekArchive(tc.input), false)
-		if got == nil || got.HTML != tc.want {
-			t.Errorf("archived layout for %s: %+v", tc.input, got)
 		}
 	}
 }

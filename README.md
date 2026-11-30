@@ -209,6 +209,7 @@ cmd/bot          - точка входа
 cmd/vault        - создание зашифрованного хранилища доступов
 internal/parser  - пост недели → worklog'и по парам "задача + дата"
 internal/bot     - Telegram: канал, предпросмотр, кнопки, пароль-фраза, настройки
+internal/bot/weekcard - отрисовка текущих и архивных карточек для чата и Mini App
 internal/notify  - когда напоминать (только по локальной базе)
 internal/calendar - производственный календарь isdayoff.ru
 internal/corp    - всё корпоративное: хранилище, VPN через sidecar, отправка

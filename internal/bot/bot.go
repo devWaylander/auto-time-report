@@ -18,6 +18,7 @@ import (
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/weekcard"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/config"
 	"github.com/devWaylander/auto-time-report/internal/corp"
@@ -210,7 +211,7 @@ func (b *Bot) today() time.Time {
 
 // send пишет владельцу в личку, HTML-разметка
 func (b *Bot) send(ctx context.Context, text string, markup models.ReplyMarkup) (*models.Message, error) {
-	if rich := weekTableMessage(text, b.cfg.MiniAppURL != nil); rich != nil {
+	if rich := weekcard.RichMessage(text, b.cfg.MiniAppURL != nil); rich != nil {
 		msg, err := b.api.SendRichMessage(ctx, &tgbot.SendRichMessageParams{
 			ChatID: b.cfg.OwnerID, RichMessage: *rich, ReplyMarkup: markup,
 		})
@@ -256,7 +257,7 @@ func (b *Bot) editMessage(ctx context.Context, messageID int, text string, marku
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: tgbot.True()},
 		ReplyMarkup:        markup,
 	}
-	if rich := weekTableMessage(text, b.cfg.MiniAppURL != nil); rich != nil {
+	if rich := weekcard.RichMessage(text, b.cfg.MiniAppURL != nil); rich != nil {
 		params.Text = ""
 		params.ParseMode = ""
 		params.LinkPreviewOptions = nil

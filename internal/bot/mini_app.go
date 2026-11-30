@@ -22,17 +22,14 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/weekcard"
 	"github.com/devWaylander/auto-time-report/internal/store"
 )
 
 //go:embed mini_app.html
 var miniAppHTML string
 
-//go:embed week_card.html
-var weekCardHTML string
-
 var miniAppPage = template.Must(template.New("mini app").Parse(miniAppHTML))
-var weekCard = template.Must(template.New("week card").Parse(weekCardHTML))
 
 func (b *Bot) miniAppKeyboard(markup models.InlineKeyboardMarkup, postID int64, submit, archive bool) models.InlineKeyboardMarkup {
 	if b.cfg.MiniAppURL == nil {
@@ -113,7 +110,7 @@ func (b *Bot) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var card bytes.Buffer
-	if err := renderWeekCard(&card, text); err != nil {
+	if err := weekcard.WriteHTML(&card, text); err != nil {
 		slog.Error("render mini app preview", "error", err)
 		http.Error(w, "Не удалось показать предпросмотр", http.StatusInternalServerError)
 		return
@@ -125,7 +122,7 @@ func (b *Bot) serveMiniAppCard(w http.ResponseWriter, r *http.Request) {
 func (b *Bot) miniAppPreview(ctx context.Context, postID int64, archive, submit bool) (string, error) {
 	if archive {
 		week, err := b.store.WeekArchive(ctx, b.userID, b.cfg.ChannelID, postID)
-		return formatWeekArchive(week.Text), err
+		return weekcard.FormatArchive(week.Text), err
 	}
 	post, err := b.workingWeekPost(ctx)
 	if err != nil {
@@ -137,18 +134,6 @@ func (b *Bot) miniAppPreview(ctx context.Context, postID int64, archive, submit 
 	week, err := b.loadWeekOf(ctx, post)
 	view := b.viewOf(ctx, week, err, submit, "")
 	return view.text, nil
-}
-
-// renderWeekCard отдаёт самодостаточный HTML для Mini App и будущего виджета
-func renderWeekCard(w io.Writer, text string) error {
-	header, rows, footer, ok := splitWeekTable(text)
-	if !ok {
-		header = text
-	}
-	// Разметка приходит из рендерера бота или сохранённого им итога
-	return weekCard.Execute(w, struct{ Header, Rows, Footer template.HTML }{
-		Header: template.HTML(header), Rows: template.HTML(rows), Footer: template.HTML(footer),
-	})
 }
 
 func validMiniAppOwner(initData, token string, ownerID int64, now time.Time) bool {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/store"
 )
 
@@ -69,7 +70,7 @@ func renderSettings(st store.Settings, vacations []store.Vacation, now time.Time
 	b.WriteString("<b>Напоминания</b>\n\n")
 	fmt.Fprintf(&b, "🔔 Ежедневное: %s · %s\n", onOff(st.DailyEnabled), st.DailyTime)
 	fmt.Fprintf(&b, "📅 Недельный предпросмотр: %s · %s %s\n", onOff(st.WeeklyEnabled),
-		strings.ToLower(weekdays[st.WeeklyWeekday]), st.WeeklyTime)
+		strings.ToLower(calendar.ShortWeekday(st.WeeklyWeekday)), st.WeeklyTime)
 	if now.Before(st.PausedUntil) {
 		fmt.Fprintf(&b, "🔕 Пауза до %s\n", st.PausedUntil.In(now.Location()).Format("02.01 15:04"))
 	} else {
@@ -182,7 +183,7 @@ func (b *Bot) cmdWeekly(ctx context.Context, args string) {
 		b.notify(ctx, "⚠️ Настройки не сохранены")
 		return
 	}
-	b.notify(ctx, fmt.Sprintf("📅 Недельный предпросмотр: %s в %s", strings.ToLower(weekdays[weekday]), hhmm))
+	b.notify(ctx, fmt.Sprintf("📅 Недельный предпросмотр: %s в %s", strings.ToLower(calendar.ShortWeekday(weekday)), hhmm))
 }
 
 func (b *Bot) cmdVacation(ctx context.Context, args string) {

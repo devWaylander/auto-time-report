@@ -21,6 +21,11 @@ const (
 	Off
 )
 
+// ShortWeekday возвращает короткое название дня для сообщений бота
+func ShortWeekday(day time.Weekday) string {
+	return [...]string{"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"}[day]
+}
+
 // WeekStart возвращает полночь понедельника в часовом поясе даты
 func WeekStart(date time.Time) time.Time {
 	midnight := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location())

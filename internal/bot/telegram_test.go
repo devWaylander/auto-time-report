@@ -1068,7 +1068,7 @@ func TestMiniAppPreview(t *testing.T) {
 	b.onMessage(ctx, dm("/status"))
 	calls := tg.take()
 	text := lastParam(calls, "sendRichMessage", "text")
-	if !strings.Contains(text, "<details><summary>Отобразить старый формат</summary>"+weekDaysOpen) ||
+	if !strings.Contains(text, "<details><summary>Отобразить старый формат</summary><blockquote><table compact>") ||
 		!strings.Contains(text, "</blockquote></details>") || !strings.Contains(text, "Итого: 15ч 30м") {
 		t.Fatalf("collapsed preview = %s", text)
 	}
@@ -1152,29 +1152,18 @@ func TestLivePreviewAdaptsToLongestDuration(t *testing.T) {
 	b.onMessage(ctx, dm("/status"))
 	short := lastParam(tg.take(), "sendRichMessage", "text")
 	active := liveID(b)
-	checkRows := func(got string, want ...string) {
-		t.Helper()
-		for _, row := range want {
-			if !strings.Contains(got, row) {
-				t.Errorf("preview has no %q: %s", row, got)
-			}
-		}
+	if !strings.Contains(short, "Итого: 15ч") {
+		t.Fatalf("initial preview: %s", short)
 	}
-	shortMonday := "<tr><td><code>Пн&#160;19.10&#160;· 8ч&#160;&#160;</code>🔹</td></tr>"
-	checkRows(short, "<blockquote><table compact>"+shortMonday,
-		"<tr><td><code>Ср&#160;21.10&#160;&#160; "+strings.Repeat("&#160;", 4)+"</code>▫️</td></tr>",
-		"</blockquote><p>&#8288;<br><b>Итого: 15ч</b>")
 
 	b.onChannelPost(ctx, edit(week, week.Text+"\nABC-2\n20.10\nСозвон - 30м", day(10, 23)), true)
 	calls := tg.take()
 	if !inPlace(calls, active, "Итого: 15ч 30м") || liveID(b) != active {
 		t.Fatalf("longer duration did not update the active preview: %+v", calls)
 	}
-	checkRows(lastParam(calls, "editMessageText", "text"),
-		"<tr><td><code>Пн&#160;19.10&#160;· 8ч"+strings.Repeat("&#160;", 6)+"</code>🔹</td></tr>",
-		"<tr><td><code>Вт&#160;20.10&#160;· 7ч&#160;30м&#160;&#160;</code>🔹 норма 8ч</td></tr>",
-		"<tr><td><code>Ср&#160;21.10&#160;&#160; "+strings.Repeat("&#160;", 8)+"</code>▫️</td></tr>",
-		"<tr><td>↳ ABC-1 7ч, ABC-2 30м</td></tr>")
+	if text := lastParam(calls, "editMessageText", "text"); !strings.Contains(text, "ABC-1 7ч, ABC-2 30м") {
+		t.Fatalf("edited tasks missing from preview: %s", text)
+	}
 
 	b.onChannelPost(ctx, edit(week, week.Text, day(10, 23).Add(time.Minute)), true)
 	calls = tg.take()
@@ -1584,8 +1573,7 @@ func TestWeekArchiveButtonLifecycle(t *testing.T) {
 	b.pending = pending
 	b.onMessage(ctx, dm("/start "+payload))
 	calls = tg.take()
-	if result := lastParam(calls, "sendRichMessage", "text"); !strings.Contains(result, "<blockquote><table compact><tr><td><code>Пн&#160;19.10&#160;· 8ч&#160;&#160;</code>☑️ вручную</td></tr>") ||
-		!strings.Contains(result, "Всё записано и отправлено на проверку") || !strings.Contains(result, "вручную") ||
+	if result := lastParam(calls, "sendRichMessage", "text"); !strings.Contains(result, "Всё записано и отправлено на проверку") || !strings.Contains(result, "вручную") ||
 		strings.Contains(result, "сегодня") || b.pending != pending || liveID(b) != active {
 		t.Fatalf("incorrect archived result or changed bot state: %+v", calls)
 	}

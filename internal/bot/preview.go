@@ -6,17 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"html"
 	"log/slog"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/weekcard"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/parser"
 	"github.com/devWaylander/auto-time-report/internal/store"
@@ -196,7 +194,7 @@ func (b *Bot) viewOf(ctx context.Context, w weekState, err error, submit bool, h
 	in.Submit = submit
 	keys.PostID, keys.Hash = w.post.ID, hashText(w.post.Text)
 	keys.Pending, keys.Unapproved, keys.Filled = in.Pending, in.Unapproved, !in.Unfilled
-	text := renderPreview(in)
+	text := in.Render()
 	problems := b.warnings(ctx, w.report)
 	if problems != "" {
 		text += "\n\n" + problems
@@ -205,9 +203,9 @@ func (b *Bot) viewOf(ctx context.Context, w weekState, err error, submit bool, h
 		text: withHeader(text), markup: b.miniAppKeyboard(previewKeyboard(keys), w.post.ID, submit, false), problems: problems, live: true,
 		archiveKnown: !in.CalendarDown || in.Mismatch || in.Pending > 0,
 	}
-	if in.complete() {
+	if in.Complete() {
 		in.Today = time.Time{}
-		view.archiveText = renderPreview(in)
+		view.archiveText = in.Render()
 	}
 	return view
 }
@@ -226,53 +224,12 @@ func (b *Bot) warnings(ctx context.Context, report parser.Report) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// dayLine - строка превью за один день
-type dayLine struct {
-	Date      time.Time
-	Kind      calendar.DayKind
-	Total     time.Duration
-	Issues    []string // "ABC-1 6ч", если задач за день больше одной
-	Submitted int      // сколько worklog'ов дня уже в Jira
-	Manual    int      // из них найдено в Jira, но поставлено не ботом
-	Worklogs  int
-	Vacation  bool          // рабочий день в отпуске из /vacation
-	InJira    time.Duration // сколько за день записано в Jira
-	Mismatch  bool          // в Jira не то, что в посте: время другое или запись из поста пропала
-}
-
-// shortfall - сколько не хватает до нормы дня; ноль - день пустой, в отпуске или норма набрана
-func (d dayLine) shortfall() time.Duration {
-	if d.Total == 0 || d.Vacation || d.Total >= d.Kind.Norm() {
-		return 0
-	}
-	return d.Kind.Norm() - d.Total
-}
-
-type previewInput struct {
-	Days         []dayLine
-	Total        time.Duration
-	Norm         time.Duration
-	Missing      []time.Time
-	Unfilled     bool // есть рабочие дни без записей, в том числе будущие: на проверку рано
-	Pending      int
-	Unapproved   int
-	Requested    bool // есть подтверждение отправки для каждой недели в посте
-	Mismatch     bool
-	CalendarDown bool
-	Today        time.Time
-	Submit       bool // превью с кнопками отправки
-}
-
-func (in previewInput) complete() bool {
-	return in.Pending == 0 && !in.Unfilled && !in.Mismatch && !in.CalendarDown && in.Requested
-}
-
-func (b *Bot) previewInput(ctx context.Context, w weekState) previewInput {
+func (b *Bot) previewInput(ctx context.Context, w weekState) weekcard.Preview {
 	dates := w.report.Dates()
 	from, to := calendar.WeekStart(dates[0]), calendar.WeekStart(dates[len(dates)-1]).AddDate(0, 0, 6)
 	today := b.today()
 
-	in := previewInput{
+	in := weekcard.Preview{
 		Today: today, Unapproved: len(w.unapproved),
 		Requested: len(w.unapproved) == 0 && w.requestedWeeks[b.postWeek(w.post).Format(time.DateOnly)],
 	}
@@ -287,7 +244,7 @@ func (b *Bot) previewInput(ctx context.Context, w weekState) previewInput {
 		if err != nil {
 			in.CalendarDown = true
 		}
-		line := dayLine{Date: d, Kind: kind, Vacation: kind != calendar.Off && b.onVacation(ctx, d)}
+		line := weekcard.Day{Date: d, Kind: kind, Vacation: kind != calendar.Off && b.onVacation(ctx, d)}
 		for _, wl := range w.report.Worklogs {
 			if !sameDay(wl.Date, d) {
 				continue
@@ -339,208 +296,6 @@ func (b *Bot) onVacation(ctx context.Context, d time.Time) bool {
 		slog.Error("check vacation", "error", err)
 	}
 	return ok
-}
-
-var weekdays = [...]string{"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"}
-
-const (
-	weekDaysOpen    = "<blockquote><table compact>"
-	weekDaysClose   = "</table></blockquote>"
-	weekStatusEmoji = `[▫☑⚠✏✅🔸🔹]\x{FE0F}?`
-	wordJoinerHTML  = "&#8288;"
-)
-
-var emojiOnlyWeekCell = regexp.MustCompile(`<td>(` + weekStatusEmoji + `)</td>`)
-var savedWeekRow = regexp.MustCompile(`<tr><td>([^<&]+)</td><td>([^<&]*)</td><td>([^<]+)</td></tr>|<tr><td colspan="3">(↳ [^<]*)</td></tr>`)
-
-func renderDayRow(date, total, status string) string {
-	return "<tr><td>" + date + "</td><td>" + total + "</td><td>" + status + "</td></tr>"
-}
-
-func renderAlignedDayRow(date, total, status string, durationWidth int) string {
-	const nbsp = "&#160;"
-	prefix := strings.ReplaceAll(date, " ", nbsp)
-	if total != "" {
-		prefix += nbsp + "· " + strings.ReplaceAll(total, " ", nbsp)
-	} else if durationWidth > 0 {
-		prefix += nbsp + nbsp + " "
-	}
-	// Обычный пробел перед временем позволяет перенести его на узком экране
-	prefix += strings.Repeat(nbsp, durationWidth-utf8.RuneCountInString(total)+2)
-	return "<tr><td><code>" + prefix + "</code>" + status + "</td></tr>"
-}
-
-func renderDayIssues(issues string) string {
-	return `<tr><td colspan="3">↳ ` + issues + "</td></tr>"
-}
-
-// alignWeekRows выравнивает значки по самой длинной длительности, в том числе в сохранённых итогах
-func alignWeekRows(rows string) string {
-	matched := savedWeekRow.FindAllStringSubmatch(rows, -1)
-	var durationWidth, matchedBytes int
-	for _, row := range matched {
-		matchedBytes += len(row[0])
-		durationWidth = max(durationWidth, utf8.RuneCountInString(row[2]))
-	}
-	if matchedBytes != len(rows) {
-		// Не перестраиваем таблицу частично, если архив содержит другую разметку
-		// U+2060 удерживает обычную высоту старых ячеек со значком на Android
-		return emojiOnlyWeekCell.ReplaceAllString(rows, `<td>${1}`+wordJoinerHTML+`</td>`)
-	}
-	var aligned strings.Builder
-	for _, row := range matched {
-		if row[4] != "" {
-			aligned.WriteString("<tr><td>" + row[4] + "</td></tr>")
-		} else {
-			aligned.WriteString(renderAlignedDayRow(row[1], row[2], row[3], durationWidth))
-		}
-	}
-	return aligned.String()
-}
-
-func splitWeekTable(text string) (header, rows, footer string, ok bool) {
-	header, rest, ok := strings.Cut(text, weekDaysOpen)
-	if !ok {
-		return "", "", "", false
-	}
-	rows, footer, ok = strings.Cut(rest, weekDaysClose)
-	if !ok {
-		return "", "", "", false
-	}
-	return strings.TrimSpace(header), rows, strings.TrimSpace(footer), true
-}
-
-// weekTableMessage собирает расширенное сообщение из недельной таблицы
-func weekTableMessage(text string, collapsed bool) *models.InputRichMessage {
-	header, rows, footer, ok := splitWeekTable(text)
-	if !ok {
-		return nil
-	}
-	table := weekDaysOpen + alignWeekRows(rows) + weekDaysClose
-	paragraphs := func(text string) string {
-		text = strings.ReplaceAll(text, "\n", "<br>")
-		return "<p>" + strings.ReplaceAll(text, "<br><br>", "</p><p>") + "</p>"
-	}
-	if footer != "" {
-		// Невидимый символ сохраняет одну пустую строку перед итогами
-		footer = wordJoinerHTML + "\n" + footer
-	}
-	if collapsed {
-		table = "<details><summary>Отобразить старый формат</summary>" + table + "</details>"
-	}
-	return &models.InputRichMessage{
-		HTML: paragraphs(header) + table + paragraphs(footer),
-	}
-}
-
-func renderPreview(in previewInput) string {
-	var b strings.Builder
-	first, last := in.Days[0].Date, in.Days[len(in.Days)-1].Date
-	fmt.Fprintf(&b, "<b>Неделя %s-%s</b>\n", first.Format("02.01"), last.Format("02.01.2006"))
-
-	b.WriteString(weekDaysOpen)
-	for _, d := range in.Days {
-		mark := "▫️"
-		switch {
-		case d.Mismatch:
-			mark = "⚠️"
-		case d.Worklogs > 0 && d.Submitted == d.Worklogs:
-			mark = "☑️"
-		case d.Submitted > 0:
-			mark = "🔸"
-		case d.Worklogs > 0 && d.Date.Equal(in.Today):
-			// Сегодняшний день ещё дописывается
-			mark = "✏️"
-		case d.Worklogs > 0:
-			mark = "🔹"
-		}
-		var notes []string
-		if d.shortfall() > 0 {
-			notes = append(notes, "норма "+parser.FormatDuration(d.Kind.Norm()))
-		}
-		switch {
-		case d.Kind == calendar.Off && d.Total > 0:
-			notes = append(notes, "выходной")
-		case d.Kind == calendar.Short:
-			notes = append(notes, "сокращённый")
-		}
-		if d.Manual > 0 {
-			notes = append(notes, "вручную")
-		}
-		if d.Mismatch {
-			notes = append(notes, "в Jira "+parser.FormatDuration(d.InJira))
-		}
-		if d.Date.Equal(in.Today) {
-			notes = append(notes, "сегодня")
-		}
-		date := weekdays[d.Date.Weekday()] + " " + d.Date.Format("02.01")
-		var total string
-		if d.Total > 0 {
-			total = parser.FormatDuration(d.Total)
-		}
-		if len(notes) > 0 {
-			mark += " " + strings.Join(notes, " · ")
-		}
-		b.WriteString(renderDayRow(date, total, mark))
-		if len(d.Issues) > 0 {
-			b.WriteString(renderDayIssues(html.EscapeString(strings.Join(d.Issues, ", "))))
-		}
-	}
-	b.WriteString(weekDaysClose + "\n")
-
-	fmt.Fprintf(&b, "<b>Итого: %s</b> из %s по норме", parser.FormatDuration(in.Total), parser.FormatDuration(in.Norm))
-	switch {
-	case in.Total < in.Norm:
-		fmt.Fprintf(&b, " (не хватает %s)", parser.FormatDuration(in.Norm-in.Total))
-	case in.Total > in.Norm:
-		fmt.Fprintf(&b, " (переработка %s)", parser.FormatDuration(in.Total-in.Norm))
-	}
-	b.WriteString("\n")
-
-	if len(in.Missing) > 0 {
-		days := make([]string, len(in.Missing))
-		for i, d := range in.Missing {
-			days[i] = d.Format("02.01")
-		}
-		fmt.Fprintf(&b, "⚠️ Нет записей за рабочие дни: %s\n", strings.Join(days, ", "))
-	}
-	// Внутри одной недели хватает дня недели; если превью шире, к нему добавляется дата
-	oneWeek := calendar.WeekStart(first).Equal(calendar.WeekStart(last))
-	var short []string
-	for _, d := range in.Days {
-		if s := d.shortfall(); s > 0 {
-			label := weekdays[d.Date.Weekday()]
-			if !oneWeek {
-				label += " " + d.Date.Format("02.01")
-			}
-			short = append(short, label+"-"+parser.FormatDuration(s))
-		}
-	}
-	if len(short) > 0 {
-		fmt.Fprintf(&b, "⚠️ Недобор: %s\n", strings.Join(short, ", "))
-	}
-	if in.CalendarDown {
-		b.WriteString("⚠️ Производственный календарь недоступен, норма посчитана по пятидневке\n")
-	}
-
-	switch {
-	case in.Pending > 0:
-		fmt.Fprintf(&b, "\nК записи в Jira: %d", in.Pending)
-	case in.Mismatch:
-		b.WriteString("\n⚠️ Есть расхождения с Jira")
-	case in.complete():
-		b.WriteString("\n✅ Всё записано и отправлено на проверку")
-	case in.Unfilled:
-		b.WriteString("\n✅ В Jira есть всё из поста")
-	case in.Unapproved > 0:
-		b.WriteString("\nНеделя заполнена, можно отправить на проверку")
-	default:
-		b.WriteString("\n✅ В Jira есть всё из поста")
-	}
-	if in.Submit && in.Unfilled && (in.Pending > 0 || in.Unapproved > 0) {
-		b.WriteString("\nНа проверку после заполнения всех рабочих дней")
-	}
-	return b.String()
 }
 
 // previewKeys - из чего собираются кнопки под превью
@@ -684,7 +439,7 @@ func (b *Bot) DailyReminder(ctx context.Context, date time.Time) error {
 		return nil
 	}
 	message, err := b.send(ctx, fmt.Sprintf("📝 В посте недели отсутствуют записи за сегодня (%s %s)",
-		strings.ToLower(weekdays[date.Weekday()]), date.Format("02.01")), statusKeyboard(postURL(post.ChatID, post.MessageID)))
+		strings.ToLower(calendar.ShortWeekday(date.Weekday())), date.Format("02.01")), statusKeyboard(postURL(post.ChatID, post.MessageID)))
 	if err != nil {
 		return err
 	}
