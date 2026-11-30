@@ -71,7 +71,9 @@ func (b *Service) DeadlineReminder(ctx context.Context, cutoff time.Time) error 
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	text := fmt.Sprintf("🗓 До 18:00 нужно записать в Jira часы по %s включительно\n/submit → «✍️ Записать»\nОтправка на проверку — в пятницу", cutoff.Format("02.01"))
+	text := fmt.Sprintf("🗓 До 18:00 нужно записать в Jira часы по %s включительно\n\n"+
+		"Отправка на проверку - в пятницу\n\n"+
+		"/submit → «✍️ Записать»", cutoff.Format("02.01"))
 	markup := StatusKeyboard(postURL(post.ChatID, post.MessageID))
 	markup.InlineKeyboard = append(markup.InlineKeyboard, []models.InlineKeyboardButton{{Text: "✖️ Скрыть", CallbackData: hideData}})
 	_, err = b.chat.Send(ctx, text, markup)
