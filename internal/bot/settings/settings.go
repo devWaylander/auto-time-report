@@ -122,7 +122,10 @@ func renderSettings(st store.Settings, vacations []store.Vacation, now time.Time
 		fmt.Fprintf(&b, "🏖 Отпуск %s-%s\n", v.Start.Format("02.01"), v.End.Format("02.01.2006"))
 	}
 	b.WriteString("\nВыходные и праздники по производственному календарю пропускаются сами\n" +
-		"Время: /daily 19:30, /weekly пт 16:00, /deadline 14:00. Отпуск: /vacation 27.10-31.10, /vacation off")
+		"Время:\n" +
+		"/daily 19:30, /weekly пт 16:00\n" +
+		"/deadline 14:00\n\n" +
+		"Отпуск: /vacation 27.10-31.10, /vacation off")
 	return b.String()
 }
 
