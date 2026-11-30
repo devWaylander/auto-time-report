@@ -247,14 +247,20 @@ func TestMissingCurrentWeekPost(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := tg.take()
-	if text := lastParam(calls, "sendMessage", "text"); text != "📝 "+noWeekPostText {
+	if text := lastParam(calls, "sendMessage", "text"); text != noWeekPostText {
 		t.Fatalf("reminder = %q, want a missing current week post", text)
 	}
 	if markup := lastParam(calls, "sendMessage", "reply_markup"); !strings.Contains(markup, "В канал") ||
 		!strings.Contains(markup, fmt.Sprintf("https://t.me/c/1234567890/%d", old.ID)) || countMethod(calls, "getChat") != 0 {
 		t.Fatalf("reminder does not link to the last known post: %+v", calls)
 	}
-	waitingID := liveID(t, b)
+	waiting := activeView(t, b)
+	waitingID := strconv.Itoa(waiting.MessageID)
+	pressButton(ctx, b, waiting.MessageID, buttonCallback(t, lastParam(calls, "sendMessage", "reply_markup"), "🔄 Обновить"))
+	calls = tg.take()
+	if text := lastParam(calls, "editMessageText", "text"); text != noWeekPostText || lastParam(calls, "editMessageText", "message_id") != waitingID {
+		t.Fatalf("refreshed reminder: %+v", calls)
+	}
 	next := channelPost("26.10\nРабота - 8ч", day(10, 26))
 	next.Chat.ID = old.Chat.ID
 	deliverPost(ctx, b, next, false)

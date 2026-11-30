@@ -121,6 +121,9 @@ func TestMissingWeekPostLinksToConfiguredChannel(t *testing.T) {
 			tg.mu.Unlock()
 			b.onMessage(ctx, dm("/status"))
 			calls := tg.take()
+			if text := lastParam(calls, "sendMessage", "text"); text != noWeekPostText {
+				t.Fatalf("/status = %q, want %q", text, noWeekPostText)
+			}
 			if got := lastParam(calls, "getChat", "chat_id"); got != fmt.Sprint(b.cfg.ChannelID) {
 				t.Fatalf("getChat for %q, want the configured channel", got)
 			}

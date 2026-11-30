@@ -72,7 +72,7 @@ func (w weekState) worklog(issue string, date time.Time) (parser.Worklog, bool) 
 
 var errNoPost = errors.New("no week post")
 
-const noWeekPostText = "Поста текущей недели в канале пока нет"
+const noWeekPostText = "📝 Поста текущей недели в канале пока нет"
 const emptyWeekPostText = "Пост недели найден, записей пока нет"
 
 func (b *Service) currentWeekPost(ctx context.Context) (store.WeekPost, error) {

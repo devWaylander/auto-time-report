@@ -383,7 +383,7 @@ func saveClosedWeek(t *testing.T, b *Bot, msg *models.Message) {
 }
 
 const (
-	noWeekPostText    = "Поста текущей недели в канале пока нет"
+	noWeekPostText    = "📝 Поста текущей недели в канале пока нет"
 	emptyWeekPostText = "Пост недели найден, записей пока нет"
 	archiveButtonText = "📋 Итог недели"
 )

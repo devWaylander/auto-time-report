@@ -27,7 +27,6 @@ func (b *Service) DailyReminder(ctx context.Context, date time.Time) error {
 	post, err := b.store.WeekPostForWeek(ctx, b.userID, week)
 	if errors.Is(err, store.ErrNotFound) {
 		view := b.viewOf(ctx, weekState{}, errNoPost, false, "")
-		view.text = "📝 " + view.text
 		return b.showActive(ctx, missingPostReminder, view, store.ActiveWeekView{WeekStart: week})
 	}
 	if err != nil {
