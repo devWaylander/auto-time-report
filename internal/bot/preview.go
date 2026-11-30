@@ -79,9 +79,18 @@ func (b *Bot) currentWeekPost(ctx context.Context) (store.WeekPost, error) {
 	return b.store.WeekPostForWeek(ctx, b.userID, calendar.WeekStart(b.now()))
 }
 
-// loadWeek читает пост текущей недели и сверяет его с уже записанным
+// workingWeekPost определяет единственный пост, для которого разрешена запись в Jira
+func (b *Bot) workingWeekPost(ctx context.Context) (store.WeekPost, error) {
+	post, err := b.unclosedWeek(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		return b.currentWeekPost(ctx)
+	}
+	return post, err
+}
+
+// loadWeek читает рабочий пост и сверяет его с уже записанным
 func (b *Bot) loadWeek(ctx context.Context) (weekState, error) {
-	post, err := b.currentWeekPost(ctx)
+	post, err := b.workingWeekPost(ctx)
 	if errors.Is(err, store.ErrNotFound) {
 		return weekState{}, errNoPost
 	}
@@ -93,7 +102,11 @@ func (b *Bot) loadWeek(ctx context.Context) (weekState, error) {
 
 // loadWeekOf - то же для конкретного поста
 func (b *Bot) loadWeekOf(ctx context.Context, post store.WeekPost) (weekState, error) {
-	report, err := parser.Parse(post.Text, b.cfg.DefaultIssue, b.now())
+	reference := b.now()
+	if !b.isCurrentWeek(post) {
+		reference = b.postWeek(post).AddDate(0, 0, 6)
+	}
+	report, err := parser.Parse(post.Text, b.cfg.DefaultIssue, reference)
 	if err != nil {
 		return weekState{post: post}, err
 	}
@@ -261,7 +274,7 @@ func (b *Bot) previewInput(ctx context.Context, w weekState) previewInput {
 
 	in := previewInput{
 		Today: today, Unapproved: len(w.unapproved),
-		Requested: len(w.unapproved) == 0 && w.requestedWeeks[b.postWeek(w.post)],
+		Requested: len(w.unapproved) == 0 && w.requestedWeeks[b.postWeek(w.post).Format(time.DateOnly)],
 	}
 	for _, date := range dates {
 		if !w.requestedWeeks[calendar.WeekStart(date).Format(time.DateOnly)] {
@@ -653,6 +666,9 @@ func (b *Bot) DailyReminder(ctx context.Context, date time.Time) error {
 	if !sameDay(date, b.today()) {
 		return nil
 	}
+	if handled, err := b.checkUnclosedWeek(ctx, false); handled || err != nil {
+		return err
+	}
 	week := calendar.WeekStart(date)
 	post, err := b.store.WeekPostForWeek(ctx, b.userID, week)
 	if errors.Is(err, store.ErrNotFound) {
@@ -681,12 +697,23 @@ func (b *Bot) DailyReminder(ctx context.Context, date time.Time) error {
 	return nil
 }
 
-// ReconcileDailyReminders повторяет уборку после сбоя или перезапуска бота
-func (b *Bot) ReconcileDailyReminders(ctx context.Context) {
+// ReconcileMessages повторяет уборку после сбоя или перезапуска бота
+func (b *Bot) ReconcileMessages(ctx context.Context) {
 	b.postMu.Lock()
 	defer b.postMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	b.finishWeekCards(ctx)
+	posts, err := b.store.PendingArchiveButtons(ctx, b.userID, b.cfg.ChannelID)
+	if err != nil {
+		slog.Warn("load pending archive buttons", "error", err)
+	}
+	for _, post := range posts {
+		b.syncBotButton(ctx, post, nil)
+	}
+	if err := b.resumeWaitingWeek(ctx); err != nil {
+		slog.Warn("resume waiting week", "error", err)
+	}
 
 	now := b.now()
 	week := calendar.WeekStart(now)

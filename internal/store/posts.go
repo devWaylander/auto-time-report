@@ -19,13 +19,15 @@ type WeekPost struct {
 	EditedAt  time.Time // нулевое значение - пост не редактировался
 	WeekStart time.Time // неделя на момент принятия поста, у старых записей может отсутствовать
 
+	Workflow          string // ready, waiting или legacy для исторических постов до миграции
+	UnclosedNoticeID  int
 	ArchiveText       string // сохранённый итог подтверждённой недели
 	BotButtonBase     string // клавиатура канала без кнопки бота
 	BotButtonArchived bool   // последняя установленная кнопка открывает итог
 }
 
 const weekPostColumns = `id, user_id, chat_id, message_id, text, posted_at, edited_at, week_start,
-	COALESCE(archive_text, ''), COALESCE(bot_button_base, ''), bot_button_archived`
+	COALESCE(archive_text, ''), COALESCE(bot_button_base, ''), bot_button_archived, workflow, COALESCE(unclosed_notice_id, 0)`
 
 // SaveWeekPost сохраняет новый пост или обновляет текст уже известного (по chat_id и message_id).
 // Апдейты Telegram обрабатываются параллельно и могут прийти не по порядку, поэтому текст обновляется,
@@ -37,13 +39,14 @@ func (s *Store) SaveWeekPost(ctx context.Context, p WeekPost) (saved WeekPost, u
 		weekStart = sql.NullString{String: formatDate(p.WeekStart), Valid: true}
 	}
 	err = s.db.QueryRowContext(ctx, `
-		INSERT INTO week_posts (user_id, chat_id, message_id, text, posted_at, edited_at, week_start)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (chat_id, message_id) DO UPDATE SET text = excluded.text, edited_at = excluded.edited_at
+		INSERT INTO week_posts (user_id, chat_id, message_id, text, posted_at, edited_at, week_start, workflow, bot_button_base)
+		VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'ready'), NULLIF(?, ''))
+		ON CONFLICT (chat_id, message_id) DO UPDATE SET text = excluded.text, edited_at = excluded.edited_at,
+          bot_button_base = COALESCE(excluded.bot_button_base, week_posts.bot_button_base)
 		WHERE excluded.edited_at >= COALESCE(week_posts.edited_at, '')
-		RETURNING id, week_start, COALESCE(archive_text, ''), COALESCE(bot_button_base, ''), bot_button_archived`,
-		p.UserID, p.ChatID, p.MessageID, p.Text, formatTime(p.PostedAt), nullTime(p.EditedAt), weekStart,
-	).Scan(&p.ID, &weekStart, &p.ArchiveText, &p.BotButtonBase, &p.BotButtonArchived)
+		RETURNING id, week_start, COALESCE(archive_text, ''), COALESCE(bot_button_base, ''), bot_button_archived, workflow, COALESCE(unclosed_notice_id, 0)`,
+		p.UserID, p.ChatID, p.MessageID, p.Text, formatTime(p.PostedAt), nullTime(p.EditedAt), weekStart, p.Workflow, p.BotButtonBase,
+	).Scan(&p.ID, &weekStart, &p.ArchiveText, &p.BotButtonBase, &p.BotButtonArchived, &p.Workflow, &p.UnclosedNoticeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		current, err := s.WeekPostByMessage(ctx, p.ChatID, p.MessageID)
 		return current, false, err
@@ -92,6 +95,21 @@ func (s *Store) WeekPostForWeek(ctx context.Context, userID int64, monday time.T
 		userID, formatDate(monday), formatTime(monday), formatTime(monday.AddDate(0, 0, 7))))
 }
 
+// UnclosedWeek возвращает первую незакрытую неделю до указанного понедельника
+func (s *Store) UnclosedWeek(ctx context.Context, userID, chatID int64, monday time.Time) (WeekPost, error) {
+	return scanWeekPost(s.db.QueryRowContext(ctx, `
+		SELECT `+weekPostColumns+` FROM week_posts
+		WHERE user_id = ? AND chat_id = ? AND workflow != 'legacy' AND archive_text IS NULL
+			AND (week_start < ? OR (week_start IS NULL AND posted_at < ?))
+		ORDER BY COALESCE(week_start, posted_at), id LIMIT 1`,
+		userID, chatID, formatDate(monday), formatTime(monday)))
+}
+
+func (s *Store) SaveUnclosedNotice(ctx context.Context, postID int64, messageID int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE week_posts SET unclosed_notice_id = ? WHERE id = ?`, messageID, postID)
+	return err
+}
+
 // WeekArchive - сохранённый итог и его последнее сообщение в личке
 type WeekArchive struct {
 	Text             string
@@ -115,19 +133,6 @@ func (s *Store) WeekArchive(ctx context.Context, userID, chatID, postID int64) (
 	return archive, nil
 }
 
-// SaveArchiveMessage запоминает последнее сообщение с итогом этого поста
-func (s *Store) SaveArchiveMessage(ctx context.Context, postID int64, messageID int) error {
-	var savedID int
-	err := s.db.QueryRowContext(ctx, `
-		UPDATE week_posts SET archive_message_id = ?
-		WHERE id = ? AND archive_text IS NOT NULL
-		RETURNING archive_message_id`, messageID, postID).Scan(&savedID)
-	if err != nil {
-		return fmt.Errorf("save archive message: %w", err)
-	}
-	return nil
-}
-
 // SaveWeekArchive обновляет итог, пустой текст возвращает пост в работу
 func (s *Store) SaveWeekArchive(ctx context.Context, postID int64, text string) error {
 	if _, err := s.db.ExecContext(ctx, `UPDATE week_posts SET archive_text = NULLIF(?, '') WHERE id = ?`, text, postID); err != nil {
@@ -144,7 +149,7 @@ func scanWeekPost(row scanner) (WeekPost, error) {
 		weekStart sql.NullString
 	)
 	err := row.Scan(&p.ID, &p.UserID, &p.ChatID, &p.MessageID, &p.Text, &postedAt, &editedAt, &weekStart,
-		&p.ArchiveText, &p.BotButtonBase, &p.BotButtonArchived)
+		&p.ArchiveText, &p.BotButtonBase, &p.BotButtonArchived, &p.Workflow, &p.UnclosedNoticeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WeekPost{}, ErrNotFound
 	}
@@ -199,6 +204,26 @@ func (s *Store) WorkingChannelBotButtons(ctx context.Context, userID, chatID int
 		buttons = append(buttons, button)
 	}
 	return buttons, rows.Err()
+}
+
+// PendingArchiveButtons возвращает посты, для которых Telegram ещё не подтвердил смену кнопки
+func (s *Store) PendingArchiveButtons(ctx context.Context, userID, chatID int64) ([]WeekPost, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+weekPostColumns+` FROM week_posts
+		WHERE user_id = ? AND chat_id = ? AND bot_button_base IS NOT NULL
+			AND bot_button_archived != (archive_text IS NOT NULL)`, userID, chatID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var posts []WeekPost
+	for rows.Next() {
+		post, err := scanWeekPost(rows)
+		if err != nil {
+			return nil, err
+		}
+		posts = append(posts, post)
+	}
+	return posts, rows.Err()
 }
 
 func (s *Store) SetChannelBotButton(ctx context.Context, postID int64, base string, archived bool) error {

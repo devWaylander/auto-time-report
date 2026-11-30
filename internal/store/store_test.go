@@ -280,6 +280,31 @@ func TestWeekPostUpsert(t *testing.T) {
 	}
 }
 
+// Если завершить переход не удалось, прежняя карточка остаётся активной после перезапуска
+func TestActiveWeekReplacementRollsBack(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	user, err := s.EnsureUser(ctx, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	friday := ActiveWeekView{WeekStart: date(t, "2026-11-23"), MessageID: 10}
+	if err := s.SaveActiveWeekView(ctx, user.ID, friday, WeekCardCleanup{}); err != nil {
+		t.Fatal(err)
+	}
+	monday := ActiveWeekView{WeekStart: date(t, "2026-11-30"), MessageID: 11}
+	missingArchive := WeekCardCleanup{MessageID: friday.MessageID, ArchivePostID: 999}
+	if err := s.SaveActiveWeekView(ctx, user.ID, monday, missingArchive); err == nil {
+		t.Fatal("replacement committed without the archive")
+	}
+	if active, err := s.ActiveWeekView(ctx, user.ID); err != nil || active != friday {
+		t.Fatalf("active after rollback = %+v, %v", active, err)
+	}
+	if pending, err := s.PendingWeekCards(ctx, user.ID); err != nil || len(pending) != 0 {
+		t.Fatalf("cleanup after rollback = %+v, %v", pending, err)
+	}
+}
+
 func TestSubmissions(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

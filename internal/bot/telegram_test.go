@@ -52,7 +52,8 @@ type fakeTelegram struct {
 	nextID   int
 	chatInfo models.ChatFullInfo
 	// Правка сообщения не проходит: его будто удалили в чате
-	editsFail bool
+	editsFail        bool
+	temporaryFailure string // метод Telegram, отвечающий 500
 	// Telegram больше не даёт удалить старое сообщение
 	deletesFail bool
 	// Telegram не принимает новое сообщение
@@ -77,9 +78,14 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := f.nextID
 	chatInfo := f.chatInfo
 	editsFail, deletesFail, sendsFail, markupFails := f.editsFail, f.deletesFail, f.sendsFail, f.markupFails
+	temporaryFailure := f.temporaryFailure
 	widgetDenied := f.widgetDenied
 	f.mu.Unlock()
 
+	if method == temporaryFailure {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": 500, "description": "Internal Server Error"})
+		return
+	}
 	if markupFails && method == "editMessageReplyMarkup" {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": 400, "description": "Bad Request: message can't be edited"})
 		return
@@ -408,11 +414,24 @@ func TestLiveMessage(t *testing.T) {
 	}
 }
 
+func saveClosedWeek(t *testing.T, b *Bot, msg *models.Message) {
+	t.Helper()
+	ctx := context.Background()
+	post, err := b.store.WeekPostByMessage(ctx, msg.Chat.ID, int64(msg.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.SaveWeekArchive(ctx, post.ID, "Сохранённый итог"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOldWeekEditsAreIgnored(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
 	old := channelPost("19.10\nРабота - 8ч", day(10, 19))
 	b.onChannelPost(ctx, old, false)
+	saveClosedWeek(t, b, old)
 	b.clock = func() time.Time { return day(10, 28) }
 	b.onChannelPost(ctx, channelPost("26.10\nРабота - 8ч", day(10, 26)), false)
 	tg.take()
@@ -458,6 +477,7 @@ func TestNextWeekPostAndLateFix(t *testing.T) {
 
 	old := channelPost("19.10\nРабота - 8ч", day(10, 19))
 	b.onChannelPost(ctx, old, false)
+	saveClosedWeek(t, b, old)
 	b.clock = func() time.Time { return day(10, 28) }
 	// Правка прошлой недели с новой датой не переводит старый пост в текущую неделю
 	b.onChannelPost(ctx, edit(old, "19.10\nРабота - 8ч\n\n26.10\nСозвон - 1ч", day(10, 26)), true)
@@ -505,8 +525,9 @@ func TestDateStartsNewWeekPost(t *testing.T) {
 	b.cfg.ChannelID = old.Chat.ID
 	b.onChannelPost(ctx, old, false)
 	b.onMessage(ctx, dm("/status"))
-	live := liveID(b)
+
 	tg.take()
+	saveClosedWeek(t, b, old)
 	b.clock = func() time.Time { return day(11, 18) }
 
 	for _, text := range []string{"Заметка о встрече\n16.11", "13.11\nРевью кода - 8ч\n16.11", "23.11"} {
@@ -518,6 +539,9 @@ func TestDateStartsNewWeekPost(t *testing.T) {
 		}
 	}
 
+	b.onMessage(ctx, dm("/status"))
+	live := liveID(b)
+	tg.take()
 	next := channelPost("16.11", day(11, 18))
 	next.Chat.ID = old.Chat.ID
 	b.onChannelPost(ctx, next, false)
@@ -550,8 +574,8 @@ func TestDateStartsNewWeekPost(t *testing.T) {
 	if err := notifier.Tick(ctx, beforeReminder); err != nil {
 		t.Fatal(err)
 	}
-	if calls := tg.take(); len(calls) != 0 {
-		t.Fatalf("the reminder was sent early: %+v", calls)
+	if messages := tg.sent(tg.take()); len(messages) != 0 {
+		t.Fatalf("the reminder was sent early: %v", messages)
 	}
 	for _, offset := range []time.Duration{time.Minute, 2 * time.Minute} {
 		if err := notifier.Tick(ctx, beforeReminder.Add(offset)); err != nil {
@@ -637,7 +661,7 @@ func TestDailyReminderCleanupRetriesOnNextWeek(t *testing.T) {
 	tg.take()
 
 	tg.mu.Lock()
-	tg.deletesFail, tg.editsFail = true, true
+	tg.deletesFail, tg.temporaryFailure = true, "editMessageText"
 	tg.mu.Unlock()
 	b.onChannelPost(ctx, edit(week, week.Text+"\n20.11\nРабота - 8ч", target), true)
 	if calls := tg.take(); lastParam(calls, "deleteMessage", "message_id") != reminderID {
@@ -646,7 +670,7 @@ func TestDailyReminderCleanupRetriesOnNextWeek(t *testing.T) {
 
 	// К понедельнику доступна правка сообщения, даже если Telegram уже не даёт удалить его
 	tg.mu.Lock()
-	tg.editsFail = false
+	tg.temporaryFailure = ""
 	tg.mu.Unlock()
 	b.clock = func() time.Time { return day(11, 23) }
 	notifier := notify.New(st, b.cal, b, b.cfg.Location, b.userID, b.cfg.DefaultIssue)
@@ -662,28 +686,6 @@ func TestDailyReminderCleanupRetriesOnNextWeek(t *testing.T) {
 	}
 }
 
-func TestFilledWeekPostReusesPreviousPreview(t *testing.T) {
-	b, tg, _, _ := newTelegramBot(t)
-	ctx := context.Background()
-	b.onChannelPost(ctx, channelPost("23.10\nРабота - 8ч", day(10, 23)), false)
-	if err := b.WeeklyPreview(ctx); err != nil {
-		t.Fatal(err)
-	}
-	previousID := liveID(b)
-	tg.take()
-
-	week := day(10, 26)
-	b.clock = func() time.Time { return week }
-	b.onChannelPost(ctx, channelPost("26.10\nРабота - 8ч", week), false)
-	if calls := tg.take(); !inPlace(calls, previousID, "Неделя 26.10") ||
-		strings.Contains(lastParam(calls, "editMessageText", "text"), "Конец рабочей недели") {
-		t.Fatalf("new post did not reuse the previous preview: %+v", calls)
-	}
-	if got := b.active.WeekStart.Format(time.DateOnly); got != week.Format(time.DateOnly) {
-		t.Fatalf("active week is %s after rollover", got)
-	}
-}
-
 func TestMissingCurrentWeekPost(t *testing.T) {
 	b, tg, runner, st := newTelegramBot(t)
 	ctx := context.Background()
@@ -691,10 +693,9 @@ func TestMissingCurrentWeekPost(t *testing.T) {
 	old.Chat.ID = -1001234567890
 	b.cfg.ChannelID = old.Chat.ID
 	b.onChannelPost(ctx, old, false)
-	b.onMessage(ctx, dm("/status"))
-	previousID := liveID(b)
+	saveClosedWeek(t, b, old)
 	tg.take()
-	// После перезапуска бот помнит старый предпросмотр
+	// Ссылка на последний принятый пост доступна и после перезапуска
 	restarted, err := New(b.cfg, st, b.cal, runner, b.userID)
 	if err != nil {
 		t.Fatal(err)
@@ -709,19 +710,13 @@ func TestMissingCurrentWeekPost(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := tg.take()
-	if text := lastParam(calls, "editMessageText", "text"); text != "📝 "+noWeekPostText {
+	if text := lastParam(calls, "sendMessage", "text"); text != "📝 "+noWeekPostText {
 		t.Fatalf("reminder = %q, want a missing current week post", text)
 	}
-	if markup := lastParam(calls, "editMessageText", "reply_markup"); !strings.Contains(markup, "В канал") ||
+	if markup := lastParam(calls, "sendMessage", "reply_markup"); !strings.Contains(markup, "В канал") ||
 		!strings.Contains(markup, fmt.Sprintf("https://t.me/c/1234567890/%d", old.ID)) || countMethod(calls, "getChat") != 0 {
 		t.Fatalf("reminder does not link to the last known post: %+v", calls)
 	}
-	if lastParam(calls, "deleteMessage", "message_id") != previousID ||
-		lastParam(calls, "editMessageText", "message_id") != previousID ||
-		countMethod(calls, "sendMessage") != 0 || liveID(b) != previousID {
-		t.Fatalf("old preview was not reused for the missing post reminder: %+v", calls)
-	}
-
 	waitingID := liveID(b)
 	next := channelPost("26.10\nРабота - 8ч", day(10, 26))
 	next.Chat.ID = old.Chat.ID
@@ -1501,7 +1496,13 @@ func TestBotButtonMovesToNewWeek(t *testing.T) {
 	old := bareChannelPost("23.10\nРабота - 8ч", day(10, 23))
 	other := models.InlineKeyboardButton{Text: "Справка", URL: "https://example.com/help"}
 	old.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{other}}}
-	b.onChannelPost(ctx, old, false)
+	legacy, _, err := st.SaveWeekPost(ctx, store.WeekPost{
+		UserID: b.userID, ChatID: old.Chat.ID, MessageID: int64(old.ID), Text: old.Text, PostedAt: day(10, 23), Workflow: "legacy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.syncBotButton(ctx, legacy, old)
 	initial := lastParam(tg.take(), "editMessageReplyMarkup", "reply_markup")
 	if !strings.Contains(initial, testBotURL) || !strings.Contains(initial, other.URL) {
 		t.Fatalf("button was not added beside the existing keyboard: %s", initial)

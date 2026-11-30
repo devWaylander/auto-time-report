@@ -27,7 +27,6 @@ const (
 	editCard
 	sendCard
 	archiveAndReplace
-	replaceMissingPostCard
 )
 
 // chooseCardAction решает, что увидит владелец после события текущей недели
@@ -49,9 +48,6 @@ func chooseCardAction(event cardEvent, old, next store.ActiveWeekView, closed bo
 	}
 	if event == missingPostReminder && sameWeek && old.Header != "" {
 		return keepCard
-	}
-	if !sameWeek && next.PostID == 0 {
-		return replaceMissingPostCard
 	}
 	if edited {
 		waitingForPost := old.PostID == 0 && event == postChanged
@@ -81,16 +77,6 @@ func (b *Bot) showActive(ctx context.Context, event cardEvent, v weekView, next 
 		return nil
 	case editCard:
 		next.MessageID = old.MessageID
-	case replaceMissingPostCard:
-		// Если старое превью уже нельзя удалить, используем его для новой недели
-		if err := b.deleteMessage(ctx, b.cfg.OwnerID, old.MessageID); err == nil || strings.Contains(err.Error(), "message to delete not found") {
-			b.clearActive(ctx)
-			old = store.ActiveWeekView{}
-		} else if err := b.editMessage(ctx, old.MessageID, v.text, v.markup); err == nil {
-			next.MessageID = old.MessageID
-			b.saveActive(ctx, next)
-			return nil
-		}
 	}
 	if next.MessageID == 0 {
 		msg, err := b.send(ctx, v.text, v.markup)
@@ -104,26 +90,69 @@ func (b *Bot) showActive(ctx context.Context, event cardEvent, v weekView, next 
 		}
 		return err
 	}
-	b.saveActive(ctx, next)
-	if action == archiveAndReplace {
-		b.archiveActive(ctx, old, archive)
-	} else if old.MessageID != 0 && old.MessageID != next.MessageID {
-		b.retireActive(ctx, old, next)
+	previous := store.WeekCardCleanup{}
+	if old.MessageID != 0 && old.MessageID != next.MessageID {
+		previous.MessageID = old.MessageID
+		previous.FallbackText = "Предпросмотр устарел"
+		if rollover {
+			previous.FallbackText = fmt.Sprintf("Неделя с %s · прошлый предпросмотр", old.WeekStart.Format("02.01.2006"))
+		}
+		if action == archiveAndReplace {
+			previous.ArchivePostID = old.PostID
+		}
+	}
+	dbCtx := context.WithoutCancel(ctx)
+	if err := b.store.SaveActiveWeekView(dbCtx, b.userID, next, previous); err != nil {
+		if next.MessageID != old.MessageID {
+			b.retireMessage(dbCtx, next.MessageID, "Предпросмотр не сохранён")
+		}
+		return err
+	}
+	b.active = next
+	if previous.MessageID != 0 {
+		b.finishWeekCards(ctx)
 	}
 	return nil
 }
 
-func (b *Bot) saveActive(ctx context.Context, next store.ActiveWeekView) {
-	b.active = next
-	if err := b.store.SaveActiveWeekView(context.WithoutCancel(ctx), b.userID, next); err != nil {
-		slog.Error("save active preview", "error", err)
+// finishWeekCards завершает сохранённые переходы. Вызывается под postMu после отправки и из планировщика
+func (b *Bot) finishWeekCards(ctx context.Context) {
+	cards, err := b.store.PendingWeekCards(ctx, b.userID)
+	if err != nil {
+		slog.Error("load pending week cards", "error", err)
+		return
+	}
+	for _, card := range cards {
+		if err := b.finishWeekCard(ctx, card); err != nil {
+			slog.Warn("finish week card", "message_id", card.MessageID, "error", err)
+		}
 	}
 }
 
-func (b *Bot) retireActive(ctx context.Context, old, next store.ActiveWeekView) {
-	text := "Предпросмотр устарел"
-	if !sameDay(old.WeekStart, next.WeekStart) {
-		text = fmt.Sprintf("Неделя с %s · прошлый предпросмотр", old.WeekStart.Format("02.01.2006"))
+func (b *Bot) finishWeekCard(ctx context.Context, card store.WeekCardCleanup) error {
+	if card.ArchivePostID != 0 {
+		archive, err := b.store.WeekArchive(ctx, b.userID, b.cfg.ChannelID, card.ArchivePostID)
+		if err == nil {
+			text, markup := b.weekArchiveView(card.ArchivePostID, archive)
+			err = b.editMessage(ctx, card.MessageID, text, markup)
+			if err != nil {
+				if strings.Contains(err.Error(), "message to edit not found") || strings.Contains(err.Error(), "message can't be edited") {
+					slog.Warn("archive card unavailable", "message_id", card.MessageID, "error", err)
+					return b.store.ForgetHiddenWeekCard(context.WithoutCancel(ctx), b.userID, card.MessageID)
+				}
+				return err
+			}
+			return b.store.ClearWeekCardCleanup(context.WithoutCancel(ctx), b.userID, card.MessageID)
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 	}
-	b.retireMessage(ctx, old.MessageID, text)
+	if err := b.removeOrCollapse(ctx, card.MessageID, card.FallbackText); err != nil {
+		if !strings.Contains(err.Error(), "message can't be edited") {
+			return err
+		}
+		slog.Warn("old card cannot be collapsed", "message_id", card.MessageID, "error", err)
+	}
+	return b.store.ClearWeekCardCleanup(context.WithoutCancel(ctx), b.userID, card.MessageID)
 }

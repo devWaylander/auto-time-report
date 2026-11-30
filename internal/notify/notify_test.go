@@ -20,7 +20,9 @@ type fakeOutput struct {
 	failures int
 }
 
-func (f *fakeOutput) ReconcileDailyReminders(context.Context) {}
+func (f *fakeOutput) ReconcileMessages(context.Context) {}
+
+func (*fakeOutput) RemindUnclosedWeek(context.Context) (bool, error) { return false, nil }
 
 func (f *fakeOutput) DailyReminder(_ context.Context, date time.Time) error {
 	if f.failures > 0 {

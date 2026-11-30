@@ -16,7 +16,8 @@ import (
 
 // Output отправляет напоминания пользователю, реализуется ботом
 type Output interface {
-	ReconcileDailyReminders(ctx context.Context)
+	ReconcileMessages(ctx context.Context)
+	RemindUnclosedWeek(ctx context.Context) (bool, error)
 	// DailyReminder - за сегодня в посте нет записей
 	DailyReminder(ctx context.Context, date time.Time) error
 	// WeeklyPreview - превью недели с кнопками отправки
@@ -41,7 +42,7 @@ func New(st *store.Store, cal Calendar, out Output, loc *time.Location, userID i
 }
 
 // Run проверяет раз в минуту, пока не отменят контекст
-func (n *Notifier) Run(ctx context.Context) {
+func (n *Notifier) Run(ctx context.Context, weekClosed <-chan struct{}) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -52,6 +53,7 @@ func (n *Notifier) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-weekClosed:
 		}
 	}
 }
@@ -60,7 +62,7 @@ func (n *Notifier) Run(ctx context.Context) {
 func (n *Notifier) Tick(ctx context.Context, now time.Time) error {
 	now = now.In(n.loc)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, n.loc)
-	n.out.ReconcileDailyReminders(ctx)
+	n.out.ReconcileMessages(ctx)
 
 	st, err := n.store.Settings(ctx, n.userID)
 	if err != nil {
@@ -86,17 +88,24 @@ func (n *Notifier) Tick(ctx context.Context, now time.Time) error {
 		return nil
 	}
 
+	daily := st.DailyEnabled && reached(now, today, st.DailyTime)
+	weekly := st.WeeklyEnabled && reached(now, today, st.WeeklyTime)
 	var errs []error
-	if st.DailyEnabled && reached(now, today, st.DailyTime) {
+	if weekly {
+		day, err := n.weeklyDay(ctx, today, st.WeeklyWeekday)
+		errs = append(errs, err)
+		weekly = err == nil && day.Equal(today)
+	}
+	if daily || weekly {
+		if blocked, err := n.out.RemindUnclosedWeek(ctx); blocked || err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+	if daily {
 		errs = append(errs, n.daily(ctx, now, today))
 	}
-	if st.WeeklyEnabled && reached(now, today, st.WeeklyTime) {
-		day, err := n.weeklyDay(ctx, today, st.WeeklyWeekday)
-		if err != nil {
-			errs = append(errs, err)
-		} else if day.Equal(today) {
-			errs = append(errs, n.weekly(ctx, today))
-		}
+	if weekly {
+		errs = append(errs, n.weekly(ctx, today))
 	}
 	return errors.Join(errs...)
 }

@@ -35,17 +35,32 @@ func (s *Store) ActiveWeekView(ctx context.Context, userID int64) (ActiveWeekVie
 	return view, err
 }
 
-func (s *Store) SaveActiveWeekView(ctx context.Context, userID int64, view ActiveWeekView) error {
-	_, err := s.db.ExecContext(ctx, `
+func (s *Store) SaveActiveWeekView(ctx context.Context, userID int64, view ActiveWeekView, previous WeekCardCleanup) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
 		INSERT INTO active_week_views (user_id, message_id, post_id, week_start, problems, submit, header)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (user_id) DO UPDATE SET message_id = excluded.message_id, post_id = excluded.post_id,
 			week_start = excluded.week_start, problems = excluded.problems, submit = excluded.submit, header = excluded.header`,
-		userID, view.MessageID, nullID(view.PostID), formatDate(view.WeekStart), view.Problems, boolToInt(view.Submit), view.Header)
-	if err != nil {
-		return fmt.Errorf("save active week view: %w", err)
-	}
-	return nil
+			userID, view.MessageID, nullID(view.PostID), formatDate(view.WeekStart), view.Problems, boolToInt(view.Submit), view.Header)
+		if err != nil {
+			return fmt.Errorf("save active week view: %w", err)
+		}
+		if view.PostID != 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE week_posts SET workflow = 'ready' WHERE id = ? AND workflow = 'waiting'`, view.PostID); err != nil {
+				return err
+			}
+		}
+		if previous.MessageID == 0 {
+			return nil
+		}
+		if previous.ArchivePostID != 0 {
+			if err := setArchiveMessage(ctx, tx, userID, previous.ArchivePostID, previous.MessageID); err != nil {
+				return err
+			}
+		}
+		return queueWeekCard(ctx, tx, userID, previous)
+	})
 }
 
 func (s *Store) DeleteActiveWeekView(ctx context.Context, userID int64) error {

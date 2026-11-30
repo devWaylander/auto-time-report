@@ -39,7 +39,7 @@ func (b *Bot) syncWeekArchive(ctx context.Context, post store.WeekPost, view wee
 
 func (b *Bot) syncBotButton(ctx context.Context, post store.WeekPost, msg *models.Message) {
 	archived := post.ArchiveText != ""
-	if msg == nil && (post.BotButtonBase == "" || post.BotButtonArchived == archived) {
+	if msg == nil && post.Workflow != "waiting" && (post.BotButtonBase == "" || post.BotButtonArchived == archived) {
 		return
 	}
 	b.mu.Lock()
@@ -68,6 +68,7 @@ func (b *Bot) syncBotButton(ctx context.Context, post store.WeekPost, msg *model
 			slog.Warn("decode channel keyboard", "error", err)
 			return
 		}
+		base, _, _ = stripWeekButtons(&base, link, archiveLink)
 	}
 	encoded, err := json.Marshal(base)
 	if err != nil {
@@ -179,24 +180,14 @@ func (b *Bot) sendWeekArchive(ctx context.Context, msg *models.Message, id strin
 		slog.Error("send week archive", "error", err)
 		return
 	}
-	if err := b.rememberWeekArchiveCard(ctx, postID, archive.MessageID, card.ID); err != nil {
+	if err := b.store.SaveArchiveMessage(context.WithoutCancel(ctx), b.userID, postID, card.ID); err != nil {
 		slog.Error("save archive message", "error", err)
 		b.retireMessage(ctx, card.ID, "Итог недели не сохранён")
 		return
 	}
+	b.finishWeekCards(ctx)
 	if err := b.deleteMessage(ctx, msg.Chat.ID, msg.ID); err != nil {
 		slog.Warn("delete archive command", "error", err)
-	}
-}
-
-func (b *Bot) archiveActive(ctx context.Context, active store.ActiveWeekView, archive store.WeekArchive) {
-	text, markup := b.weekArchiveView(active.PostID, archive)
-	if err := b.editMessage(ctx, active.MessageID, text, markup); err != nil {
-		slog.Warn("archive active preview", "error", err)
-		return
-	}
-	if err := b.rememberWeekArchiveCard(ctx, active.PostID, archive.MessageID, active.MessageID); err != nil {
-		slog.Error("save archive message", "error", err)
 	}
 }
 
@@ -209,16 +200,6 @@ func (b *Bot) weekArchiveView(postID int64, archive store.WeekArchive) (string, 
 		markup = b.miniAppKeyboard(markup, postID, false, true)
 	}
 	return text, markup
-}
-
-func (b *Bot) rememberWeekArchiveCard(ctx context.Context, postID int64, previousID, messageID int) error {
-	if err := b.store.SaveArchiveMessage(context.WithoutCancel(ctx), postID, messageID); err != nil {
-		return err
-	}
-	if previousID != 0 && previousID != messageID {
-		b.retireMessage(ctx, previousID, "Итог недели обновлён")
-	}
-	return nil
 }
 
 // В старых итогах значок стоит после даты и необязательного времени

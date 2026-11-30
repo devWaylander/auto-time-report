@@ -4,6 +4,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -36,6 +37,7 @@ type Calendar interface {
 }
 
 type Config struct {
+	WeekClosed   chan<- struct{} // разбудить планировщик после закрытия предыдущей недели
 	Token        secret.String
 	OwnerID      int64
 	ChannelID    int64
@@ -305,25 +307,53 @@ func (b *Bot) onChannelPost(ctx context.Context, msg *models.Message, edited boo
 	}
 
 	known, err := b.store.WeekPostByMessage(ctx, post.ChatID, post.MessageID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		slog.Error("find week post", "error", err)
+		return
+	}
+	if known.ID == 0 && !parser.LooksLikePost(post.Text) {
+		return
+	}
+	if known.ID != 0 && !b.isCurrentWeek(known) && (known.ArchiveText != "" || known.Workflow == "legacy") {
+		return
+	}
+	unclosed, err := b.unclosedWeek(ctx)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		slog.Error("find unclosed week", "error", err)
+		return
+	}
+	if known.ID != 0 && !b.isCurrentWeek(known) && known.ID != unclosed.ID && known.Workflow != "waiting" {
+		return
+	}
+	waiting := unclosed.ID != 0 && unclosed.ID != known.ID
+	if waiting {
+		post.Workflow = "waiting"
+		if msg.ReplyMarkup != nil {
+			base, err := json.Marshal(msg.ReplyMarkup)
+			if err != nil {
+				slog.Error("encode deferred post keyboard", "error", err)
+				return
+			}
+			post.BotButtonBase = string(base)
+		}
+	}
 	var saved store.WeekPost
 	var updated bool
-	switch {
-	case err == nil:
-		if !b.isCurrentWeek(known) {
-			return
-		}
-		saved, updated = b.updateKnownPost(ctx, post)
-	case errors.Is(err, store.ErrNotFound):
-		if !parser.LooksLikePost(post.Text) {
-			return
-		}
+	if known.ID == 0 {
 		saved, updated = b.considerNewPost(ctx, post)
-	default:
-		slog.Error("find week post", "error", err)
+	} else {
+		saved, updated = b.updateKnownPost(ctx, post)
 	}
-	if updated && b.isCurrentWeek(saved) {
-		b.onPostChanged(ctx, saved, msg)
+	if !updated || waiting {
+		return
 	}
+	if saved.ID == unclosed.ID {
+		if _, err := b.showUnclosedWeek(ctx, saved, true); err != nil {
+			slog.Warn("update unclosed week", "error", err)
+		}
+		return
+	}
+	b.onPostChanged(ctx, saved, msg)
 }
 
 // updateKnownPost сохраняет правку поста текущей недели
@@ -344,6 +374,9 @@ func (b *Bot) showPreview(ctx context.Context, submit bool, header string) error
 }
 
 func (b *Bot) showPreviewLocked(ctx context.Context, submit bool, event cardEvent, header string) error {
+	if handled, err := b.checkUnclosedWeek(ctx, true); handled || err != nil {
+		return err
+	}
 	week := calendar.WeekStart(b.now())
 	w, err := b.loadWeek(ctx)
 	if err == nil {
@@ -363,22 +396,35 @@ func (b *Bot) showPreviewLocked(ctx context.Context, submit bool, event cardEven
 
 // retireMessage удаляет старое сообщение или сворачивает его до одной строки без кнопок
 func (b *Bot) retireMessage(ctx context.Context, messageID int, text string) bool {
-	if err := b.deleteMessage(ctx, b.cfg.OwnerID, messageID); err == nil || strings.Contains(err.Error(), "message to delete not found") {
-		return true
-	}
-	noButtons := models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{}}
-	if err := b.editMessage(ctx, messageID, text, noButtons); err != nil {
+	if err := b.removeOrCollapse(ctx, messageID, text); err != nil {
 		slog.Warn("retire message", "error", err)
 		return false
 	}
 	return true
 }
 
+func (b *Bot) removeOrCollapse(ctx context.Context, messageID int, text string) error {
+	err := b.deleteMessage(ctx, b.cfg.OwnerID, messageID)
+	if err == nil || strings.Contains(err.Error(), "message to delete not found") {
+		return nil
+	}
+	if !strings.Contains(err.Error(), "message can't be deleted") {
+		return err
+	}
+	noButtons := models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{}}
+	err = b.editMessage(ctx, messageID, text, noButtons)
+	if err != nil && strings.Contains(err.Error(), "message to edit not found") {
+		return nil
+	}
+	return err
+}
+
 func (b *Bot) clearActive(ctx context.Context) {
-	b.active = store.ActiveWeekView{}
 	if err := b.store.DeleteActiveWeekView(context.WithoutCancel(ctx), b.userID); err != nil {
 		slog.Error("forget active preview", "error", err)
+		return
 	}
+	b.active = store.ActiveWeekView{}
 }
 
 // onPostChanged обновляет текущий предпросмотр и сообщает о новых проблемах, вызывать под postMu
@@ -416,6 +462,12 @@ func (b *Bot) refreshLive(ctx context.Context, post store.WeekPost) {
 		slog.Warn("read post after submit", "error", err)
 		return
 	}
+	if !b.isCurrentWeek(current) && current.ArchiveText == "" {
+		if _, err := b.showUnclosedWeek(ctx, current, true); err != nil {
+			slog.Warn("refresh unclosed week after submit", "error", err)
+		}
+		return
+	}
 	if b.active.PostID == post.ID && b.isCurrentWeek(current) {
 		b.onPostChanged(ctx, current, nil)
 		return
@@ -430,21 +482,26 @@ func (b *Bot) hideMessage(ctx context.Context, messageID int) bool {
 	if messageID == 0 || !b.retireMessage(ctx, messageID, "Сообщение скрыто") {
 		return false
 	}
+	if err := b.store.ForgetHiddenWeekCard(context.WithoutCancel(ctx), b.userID, messageID); err != nil {
+		slog.Warn("forget hidden week card", "error", err)
+		return false
+	}
 	if b.active.MessageID == messageID {
-		b.clearActive(ctx)
+		b.active = store.ActiveWeekView{}
 	}
 	return true
 }
 
 func (b *Bot) isCurrentWeek(post store.WeekPost) bool {
-	return b.postWeek(post) == calendar.WeekStart(b.now()).Format(time.DateOnly)
+	return sameDay(b.postWeek(post), calendar.WeekStart(b.now()))
 }
 
-func (b *Bot) postWeek(post store.WeekPost) string {
+func (b *Bot) postWeek(post store.WeekPost) time.Time {
 	if post.WeekStart.IsZero() {
-		return calendar.WeekStart(post.PostedAt.In(b.cfg.Location)).Format(time.DateOnly)
+		return calendar.WeekStart(post.PostedAt.In(b.cfg.Location))
 	}
-	return post.WeekStart.Format(time.DateOnly)
+	year, month, day := post.WeekStart.Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, b.cfg.Location)
 }
 
 // emptyDatesWarning - предупреждение о датах без записей. Это не ошибка: день может быть ещё не дописан
@@ -482,7 +539,7 @@ func (b *Bot) considerNewPost(ctx context.Context, post store.WeekPost) (store.W
 		slog.Error("load week post", "error", err)
 		return store.WeekPost{}, false
 	default:
-		if b.postWeek(post) <= b.postWeek(current) {
+		if !b.postWeek(post).After(b.postWeek(current)) {
 			return store.WeekPost{}, false
 		}
 	}

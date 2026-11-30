@@ -66,7 +66,9 @@ func run() error {
 
 	cal := calendar.New(cfg.CalendarURL)
 	runner := corp.NewRunner(cfg.CredsFile, corp.NewTunnel(cfg.VPNRunDir, cfg.ConnectTimeout), cfg.StartTime)
+	weekClosed := make(chan struct{}, 1)
 	b, err := bot.New(bot.Config{
+		WeekClosed:   weekClosed,
 		Token:        cfg.TelegramToken,
 		OwnerID:      cfg.TelegramOwnerID,
 		ChannelID:    cfg.TelegramChannelID,
@@ -99,7 +101,7 @@ func run() error {
 		}()
 	}
 
-	go notify.New(st, cal, b, cfg.Timezone, user.ID, cfg.DefaultIssue).Run(ctx)
+	go notify.New(st, cal, b, cfg.Timezone, user.ID, cfg.DefaultIssue).Run(ctx, weekClosed)
 
 	// Если Telegram недоступен долго, выходим: Docker перезапустит бота, и он заново подключится к сети
 	// VPN-sidecar'а. После перезапуска sidecar'а старое сетевое пространство бота остаётся без сети

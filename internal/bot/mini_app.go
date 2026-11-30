@@ -127,7 +127,7 @@ func (b *Bot) miniAppPreview(ctx context.Context, postID int64, archive, submit 
 		week, err := b.store.WeekArchive(ctx, b.userID, b.cfg.ChannelID, postID)
 		return formatWeekArchive(week.Text), err
 	}
-	post, err := b.currentWeekPost(ctx)
+	post, err := b.workingWeekPost(ctx)
 	if err != nil {
 		return "", err
 	}

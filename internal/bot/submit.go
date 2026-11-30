@@ -62,7 +62,7 @@ func (b *Bot) onSubmitButton(ctx context.Context, cq *models.CallbackQuery, mess
 		return
 	}
 
-	post, err := b.currentWeekPost(ctx)
+	post, err := b.workingWeekPost(ctx)
 	if err != nil || post.ID != postID || hashText(post.Text) != hash {
 		b.answer(ctx, cq, "Пост изменился, свежий предпросмотр ниже", false)
 		if err := b.showPreviewLocked(ctx, true, cardRequested, ""); err != nil {
