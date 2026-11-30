@@ -361,11 +361,21 @@ func (b *Bot) showPreviewLocked(ctx context.Context, submit bool, messageID int,
 	return err
 }
 
-// showActive обновляет сообщение на месте или сначала отправляет новое, затем убирает прежнее
+// showActive обновляет активную карточку и сохраняет итог закрытой недели при переходе
 func (b *Bot) showActive(ctx context.Context, v weekView, next store.ActiveWeekView) error {
 	old := b.active
-	if next.MessageID == 0 && next.PostID == 0 && old.MessageID != 0 &&
-		old.WeekStart.Format(time.DateOnly) != next.WeekStart.Format(time.DateOnly) {
+	rollover := old.MessageID != 0 && old.WeekStart.Format(time.DateOnly) != next.WeekStart.Format(time.DateOnly)
+	var archive store.WeekArchive
+	if rollover && old.PostID != 0 {
+		var err error
+		archive, err = b.store.WeekArchive(ctx, b.userID, b.cfg.ChannelID, old.PostID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+	}
+	if archive.Text != "" {
+		next.MessageID = 0
+	} else if rollover && next.MessageID == 0 && next.PostID == 0 {
 		// Если старое превью уже нельзя удалить, используем его для новой недели
 		if err := b.deleteMessage(ctx, b.cfg.OwnerID, old.MessageID); err == nil || strings.Contains(err.Error(), "message to delete not found") {
 			b.clearActive(ctx)
@@ -389,7 +399,9 @@ func (b *Bot) showActive(ctx context.Context, v weekView, next store.ActiveWeekV
 		return err
 	}
 	b.saveActive(ctx, next)
-	if old.MessageID != 0 && old.MessageID != next.MessageID {
+	if archive.Text != "" {
+		b.archiveActive(ctx, old, archive)
+	} else if old.MessageID != 0 && old.MessageID != next.MessageID {
 		b.retireActive(ctx, old, next)
 	}
 	return nil
@@ -448,7 +460,7 @@ func (b *Bot) onPostChanged(ctx context.Context, post store.WeekPost, msg *model
 		return
 	}
 	next.Problems = v.problems
-	// Новый пост без проблем обновляет текущий статус без пуша, даже при смене недели
+	// Новый пост без проблем переиспользует карточку, если в ней нет итога прошлой недели
 	if v.problems == "" || sameWeek && (active.PostID == 0 && err == nil ||
 		active.PostID == post.ID && v.problems == active.Problems) {
 		next.MessageID = active.MessageID

@@ -173,6 +173,34 @@ func (b *Bot) sendWeekArchive(ctx context.Context, msg *models.Message, id strin
 		b.notify(ctx, "Итог недели недоступен")
 		return
 	}
+	text, markup := b.weekArchiveView(postID, archive)
+	card, err := b.send(ctx, text, markup)
+	if err != nil {
+		slog.Error("send week archive", "error", err)
+		return
+	}
+	if err := b.rememberWeekArchiveCard(ctx, postID, archive.MessageID, card.ID); err != nil {
+		slog.Error("save archive message", "error", err)
+		b.retireMessage(ctx, card.ID, "Итог недели не сохранён")
+		return
+	}
+	if err := b.deleteMessage(ctx, msg.Chat.ID, msg.ID); err != nil {
+		slog.Warn("delete archive command", "error", err)
+	}
+}
+
+func (b *Bot) archiveActive(ctx context.Context, active store.ActiveWeekView, archive store.WeekArchive) {
+	text, markup := b.weekArchiveView(active.PostID, archive)
+	if err := b.editMessage(ctx, active.MessageID, text, markup); err != nil {
+		slog.Warn("archive active preview", "error", err)
+		return
+	}
+	if err := b.rememberWeekArchiveCard(ctx, active.PostID, archive.MessageID, active.MessageID); err != nil {
+		slog.Error("save archive message", "error", err)
+	}
+}
+
+func (b *Bot) weekArchiveView(postID int64, archive store.WeekArchive) (string, models.ReplyMarkup) {
 	row := append(postButton(postURL(b.cfg.ChannelID, archive.ChannelMessageID)),
 		models.InlineKeyboardButton{Text: "✖️ Скрыть", CallbackData: hideData})
 	text := formatWeekArchive(archive.Text)
@@ -180,22 +208,17 @@ func (b *Bot) sendWeekArchive(ctx context.Context, msg *models.Message, id strin
 	if _, _, _, ok := splitWeekTable(text); ok {
 		markup = b.miniAppKeyboard(markup, postID, false, true)
 	}
-	card, err := b.send(ctx, text, markup)
-	if err != nil {
-		slog.Error("send week archive", "error", err)
-		return
+	return text, markup
+}
+
+func (b *Bot) rememberWeekArchiveCard(ctx context.Context, postID int64, previousID, messageID int) error {
+	if err := b.store.SaveArchiveMessage(context.WithoutCancel(ctx), postID, messageID); err != nil {
+		return err
 	}
-	if err := b.store.SaveArchiveMessage(context.WithoutCancel(ctx), postID, card.ID); err != nil {
-		slog.Error("save archive message", "error", err)
-		b.retireMessage(ctx, card.ID, "Итог недели не сохранён")
-		return
+	if previousID != 0 && previousID != messageID {
+		b.retireMessage(ctx, previousID, "Итог недели обновлён")
 	}
-	if archive.MessageID != 0 && archive.MessageID != card.ID {
-		b.retireMessage(ctx, archive.MessageID, "Итог недели обновлён")
-	}
-	if err := b.deleteMessage(ctx, msg.Chat.ID, msg.ID); err != nil {
-		slog.Warn("delete archive command", "error", err)
-	}
+	return nil
 }
 
 // В старых итогах значок стоит после даты и необязательного времени

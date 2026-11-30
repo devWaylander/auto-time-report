@@ -740,6 +740,65 @@ func TestMissingCurrentWeekPost(t *testing.T) {
 	}
 }
 
+func TestRolloverPreservesClosedWeekAsArchive(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		publishNewPost  bool
+		wantCurrentText string
+	}{
+		{name: "missing post reminder", wantCurrentText: noWeekPostText},
+		{name: "new post before reminder", publishNewPost: true, wantCurrentText: "Неделя 26.10"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, tg, _, st := newTelegramBot(t)
+			ctx := context.Background()
+			old := channelPost("23.10\nРабота - 8ч", day(10, 23))
+			b.onChannelPost(ctx, old, false)
+			if err := b.WeeklyPreview(ctx); err != nil {
+				t.Fatal(err)
+			}
+			active := b.active
+			if active.PostID == 0 || active.MessageID == 0 {
+				t.Fatalf("missing Friday preview: %+v", active)
+			}
+			const archivedText = "<b>Неделя 19.10-23.10.2026</b>\n<pre>Пн 19.10  8ч  ☑️</pre>\n" +
+				"✅ Всё записано и отправлено на проверку"
+			if err := st.SaveWeekArchive(ctx, active.PostID, archivedText); err != nil {
+				t.Fatal(err)
+			}
+			tg.take()
+
+			monday := day(10, 26)
+			b.clock = func() time.Time { return monday }
+			if tc.publishNewPost {
+				b.onChannelPost(ctx, channelPost("26.10\nРабота - 8ч", monday), false)
+			} else if err := b.DailyReminder(ctx, monday); err != nil {
+				t.Fatal(err)
+			}
+			calls := tg.take()
+			currentText := lastParam(calls, "sendMessage", "text") + lastParam(calls, "sendRichMessage", "text")
+			if !strings.Contains(currentText, tc.wantCurrentText) || b.active.MessageID == active.MessageID ||
+				b.active.WeekStart.Format(time.DateOnly) != monday.Format(time.DateOnly) {
+				t.Fatalf("new week did not get its own message: active=%+v calls=%+v", b.active, calls)
+			}
+			if countMethod(calls, "deleteMessage") != 0 ||
+				lastParam(calls, "editMessageText", "message_id") != strconv.Itoa(active.MessageID) ||
+				lastParam(calls, "editMessageText", "text") != weekTableMessage(formatWeekArchive(archivedText), false).HTML {
+				t.Fatalf("Friday preview was not converted to the archived result: %+v", calls)
+			}
+			markup := lastParam(calls, "editMessageText", "reply_markup")
+			if !strings.Contains(markup, postURL(old.Chat.ID, int64(old.ID))) ||
+				!strings.Contains(markup, "Скрыть") || strings.Contains(markup, "Обновить") {
+				t.Fatalf("archive controls are incorrect: %s", markup)
+			}
+			archive, err := st.WeekArchive(ctx, b.userID, old.Chat.ID, active.PostID)
+			if err != nil || archive.MessageID != active.MessageID || archive.Text != archivedText {
+				t.Fatalf("archived message was not stored: %+v, %v", archive, err)
+			}
+		})
+	}
+}
+
 func TestMissingWeekPostLinksToConfiguredChannel(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	b.cfg.ChannelID = -1001234567890
