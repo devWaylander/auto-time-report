@@ -11,6 +11,7 @@ import (
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/chat"
 	"github.com/devWaylander/auto-time-report/internal/bot/miniapp"
 	"github.com/devWaylander/auto-time-report/internal/bot/week/card"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
@@ -189,8 +190,7 @@ func (b *Service) OpenArchive(ctx context.Context, msg *models.Message, id strin
 }
 
 func (b *Service) weekArchiveView(postID int64, archive store.WeekArchive) (string, models.ReplyMarkup) {
-	row := append(postButton(postURL(b.cfg.ChannelID, archive.ChannelMessageID)),
-		models.InlineKeyboardButton{Text: "✖️ Скрыть", CallbackData: hideData})
+	row := append(postButton(postURL(b.cfg.ChannelID, archive.ChannelMessageID)), chat.HideButton())
 	text := card.FormatArchive(archive.Text)
 	markup := models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{row}}
 	if card.HasTable(text) {

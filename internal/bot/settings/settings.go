@@ -148,6 +148,7 @@ func settingsKeyboard(st store.Settings, now time.Time) models.ReplyMarkup {
 		{reminderButton("недельное", st.WeeklyEnabled, setWeeklyOn, setWeeklyOff)},
 		{reminderButton("напоминание о таймшите", st.DeadlineEnabled, setDeadlineOn, setDeadlineOff)},
 		pause,
+		{chat.HideButton()},
 	}}
 }
 

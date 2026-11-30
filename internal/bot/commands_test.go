@@ -59,8 +59,14 @@ func TestSettingsRouting(t *testing.T) {
 
 	const cardID = 101
 	pressButton(t.Context(), b, cardID, data)
-	if id := lastParam(tg.take(), "editMessageText", "message_id"); id != strconv.Itoa(cardID) {
+	calls := tg.take()
+	if id := lastParam(calls, "editMessageText", "message_id"); id != strconv.Itoa(cardID) {
 		t.Fatalf("settings callback edited message %q, want %d", id, cardID)
+	}
+	hide := buttonCallback(t, lastParam(calls, "editMessageText", "reply_markup"), "✖️ Скрыть")
+	pressButton(t.Context(), b, cardID, hide)
+	if id := lastParam(tg.take(), "deleteMessage", "message_id"); id != strconv.Itoa(cardID) {
+		t.Fatalf("hide deleted message %q, want settings card %d", id, cardID)
 	}
 }
 

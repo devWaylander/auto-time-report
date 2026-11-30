@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/chat"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/parser"
 	"github.com/devWaylander/auto-time-report/internal/store"
@@ -75,7 +76,7 @@ func (b *Service) DeadlineReminder(ctx context.Context, cutoff time.Time) error 
 		"Отправка на проверку - в пятницу\n\n"+
 		"/submit → «✍️ Записать»", cutoff.Format("02.01"))
 	markup := StatusKeyboard(postURL(post.ChatID, post.MessageID))
-	markup.InlineKeyboard = append(markup.InlineKeyboard, []models.InlineKeyboardButton{{Text: "✖️ Скрыть", CallbackData: hideData}})
+	markup.InlineKeyboard = append(markup.InlineKeyboard, []models.InlineKeyboardButton{chat.HideButton()})
 	_, err = b.chat.Send(ctx, text, markup)
 	return err
 }

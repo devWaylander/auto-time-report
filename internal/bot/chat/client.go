@@ -13,6 +13,12 @@ import (
 	"github.com/devWaylander/auto-time-report/internal/bot/week/card"
 )
 
+const HideCallback = "x"
+
+func HideButton() models.InlineKeyboardButton {
+	return models.InlineKeyboardButton{Text: "✖️ Скрыть", CallbackData: HideCallback}
+}
+
 type Client struct {
 	API       *tgbot.Bot
 	OwnerID   int64

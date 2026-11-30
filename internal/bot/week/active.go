@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/chat"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
 	"github.com/devWaylander/auto-time-report/internal/store"
 )
@@ -265,7 +266,7 @@ func (b *Service) HandleCallback(ctx context.Context, cq *models.CallbackQuery, 
 	case cq.Data == viewNew:
 		b.chat.Answer(ctx, cq, "", false)
 		b.SendPreview(ctx, false)
-	case cq.Data == hideData:
+	case cq.Data == chat.HideCallback:
 		if !b.hideMessage(ctx, messageID) {
 			b.chat.Answer(ctx, cq, "Не удалось скрыть сообщение", false)
 			return true

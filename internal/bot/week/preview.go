@@ -15,6 +15,7 @@ import (
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/devWaylander/auto-time-report/internal/bot/chat"
 	"github.com/devWaylander/auto-time-report/internal/bot/miniapp"
 	"github.com/devWaylander/auto-time-report/internal/bot/week/card"
 	"github.com/devWaylander/auto-time-report/internal/calendar"
@@ -26,7 +27,6 @@ const (
 	submitPrefix = "s:"
 	// "Обновить" под уведомлением о посте из прошлых версий бота: n:<ID поста>
 	noticePrefix = "n:"
-	hideData     = "x"
 	// Превью по кнопке: viewStatus и viewSubmit перерисовывают это же сообщение, viewNew присылает новое
 	viewStatus = "v:status"
 	viewSubmit = "v:submit"
@@ -325,7 +325,7 @@ func previewKeyboard(k previewKeys) models.InlineKeyboardMarkup {
 			row = append(row, models.InlineKeyboardButton{Text: "📨 К отправке", CallbackData: viewSubmit})
 		}
 	} else {
-		nav = append(nav, models.InlineKeyboardButton{Text: "✖️ Скрыть", CallbackData: hideData})
+		nav = append(nav, chat.HideButton())
 		data := func(approve bool) string {
 			a := "0"
 			if approve {
