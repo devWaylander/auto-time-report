@@ -90,9 +90,10 @@ func RichMessage(text string, collapsed bool) *models.InputRichMessage {
 		return nil
 	}
 	table := weekDaysOpen + alignWeekRows(rows) + weekDaysClose
-	paragraphs := func(text string) string {
-		text = strings.ReplaceAll(text, "\n", "<br>")
-		return "<p>" + strings.ReplaceAll(text, "<br><br>", "</p><p>") + "</p>"
+	paragraph := func(text string) string {
+		// Между абзацами Telegram может не оставлять отступ. U+2060 сохраняет пустую строку
+		text = strings.ReplaceAll(text, "\n\n", "\n"+wordJoinerHTML+"\n")
+		return "<p>" + strings.ReplaceAll(text, "\n", "<br>") + "</p>"
 	}
 	if footer != "" {
 		// Невидимый символ сохраняет одну пустую строку перед итогами
@@ -102,6 +103,6 @@ func RichMessage(text string, collapsed bool) *models.InputRichMessage {
 		table = "<details><summary>Отобразить старый формат</summary>" + table + "</details>"
 	}
 	return &models.InputRichMessage{
-		HTML: paragraphs(header) + table + paragraphs(footer),
+		HTML: paragraph(header) + table + paragraph(footer),
 	}
 }

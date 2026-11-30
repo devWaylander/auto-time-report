@@ -372,6 +372,37 @@ func TestPreviewButtons(t *testing.T) {
 	}
 }
 
+func TestSubmitPreviewPreservesBlankLines(t *testing.T) {
+	b, tg, _, st := newTelegramBot(t)
+	ctx := t.Context()
+	monday := day(11, 30)
+	b.clock = func() time.Time { return monday.Add(12 * time.Hour) }
+	deliverPost(ctx, b, channelPost("30.11\nРабота - 8ч", monday), false)
+	post, err := st.LatestWeekPost(ctx, b.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SaveSubmission(ctx, store.Submission{
+		UserID: b.userID, WeekPostID: post.ID, WorkDate: monday, IssueKey: "ABC-1",
+		Duration: 8 * time.Hour, WorklogID: 1, PeriodID: 228,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tg.take()
+	b.onMessage(ctx, dm("/submit"))
+	sent := tg.take()
+	refresh := buttonCallback(t, lastParam(sent, "sendRichMessage", "reply_markup"), "🔄 Обновить")
+	pressButton(ctx, b, activeView(t, b).MessageID, refresh)
+
+	const want = "<b>Итого: 8ч</b> из 40ч по норме (не хватает 32ч)<br>&#8288;<br>" +
+		"✅ В Jira есть всё из поста<br>&#8288;<br>На проверку после заполнения всех рабочих дней"
+	for _, html := range []string{lastParam(sent, "sendRichMessage", "text"), lastParam(tg.take(), "editMessageText", "text")} {
+		if !strings.Contains(html, want) {
+			t.Errorf("submit preview lost blank lines:\n%s", html)
+		}
+	}
+}
+
 func TestLivePreviewAdaptsToLongestDuration(t *testing.T) {
 	b, tg, _, _ := newTelegramBot(t)
 	ctx := context.Background()
